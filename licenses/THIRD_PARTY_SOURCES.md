@@ -13,6 +13,7 @@ redistribution obligations have been discharged.
 | @imagemagick/magick-wasm | 0.0.46 | Apache-2.0 | https://github.com/dlemstra/magick-wasm |
 | heic-to | 1.6.7 | LGPL-3.0 | https://github.com/hoppergee/heic-to |
 | libheif bundled by heic-to | 1.23.7 | LGPL-3.0 | https://github.com/strukturag/libheif/tree/v1.23.7 |
+| SheetJS Community Edition (`xlsx`) | 0.20.3 | Apache-2.0 | https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz |
 
 ## CLI HEIC components
 

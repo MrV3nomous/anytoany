@@ -14,7 +14,7 @@ AnyToAny's own source code is offered under the MIT License. Dependencies and lo
 - libvips — LGPL-2.1-or-later; used by Sharp and exposes optional format loaders depending on the build configuration.
 - bmp-js — MIT. BMP/DIB decoder adapter used by the terminal environment.
 - Mammoth — BSD-2-Clause. Local DOCX text extraction and HTML conversion.
-- SheetJS (`xlsx`) — Apache-2.0. Local spreadsheet, delimited-text and JSON table conversion.
+- **SheetJS Community Edition (`xlsx`) 0.20.3** — Apache-2.0. Installed from the official SheetJS CDN distribution rather than the outdated npm registry release. Used for local spreadsheet, delimited-text and JSON table conversion. See [SheetJS installation documentation](https://docs.sheetjs.com/docs/getting-started/installation/).
 - Tesseract.js — Apache-2.0. Browser-side OCR; its trained language data is obtained separately on first use.
 - `@ffmpeg/ffmpeg` — MIT. JavaScript wrapper for the browser FFmpeg runtime.
 - `@ffmpeg/core` — GPL-2.0-or-later. FFmpeg WebAssembly codec core used for browser audio/video conversion. Review the exact FFmpeg build configuration and comply with its GPL obligations before redistributing a bundled application.
