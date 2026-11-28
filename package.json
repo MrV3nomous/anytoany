@@ -1,0 +1,158 @@
+{
+  "name": "anytoany",
+  "version": "0.9.4",
+  "private": true,
+  "description": "Local-first universal file conversion with simple and advanced modes, multi-output selection, EPUB text exports and grouped batch processing.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0",
+    "npm": ">=10.8.0"
+  },
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "typecheck": "tsc --noEmit",
+    "cli": "tsx src/cli/index.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "cli:engines": "tsx src/cli/index.ts engines",
+    "cli:catalog": "tsx src/cli/index.ts catalog",
+    "format": "biome format --write .",
+    "lint": "biome lint --max-diagnostics=200 .",
+    "check": "biome check --max-diagnostics=200 .",
+    "check:write": "biome check --write --max-diagnostics=200 .",
+    "text": "tsx src/cli/index.ts text",
+    "convert": "tsx src/cli/index.ts convert",
+    "desktop:dev": "node desktop/dev.js",
+    "desktop:build": "npm run typecheck && vite build --mode desktop",
+    "desktop:pack": "npm run desktop:build && electron-builder --win dir",
+    "desktop:dist": "npm run desktop:build && electron-builder --win nsis",
+    "desktop:portable": "npm run desktop:build && electron-builder --win portable"
+  },
+  "dependencies": {
+    "commander": "^14.0.2",
+    "fflate": "^0.8.2",
+    "heic-convert": "^2.1.0",
+    "heic-to": "^1.6.7",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "sharp": "^0.35.5",
+    "bmp-js": "^0.1.0",
+    "pdf-lib": "^1.17.1",
+    "gifenc": "^1.0.3",
+    "utif": "^3.1.0",
+    "pdfjs-dist": "^6.5.438",
+    "@imagemagick/magick-wasm": "^0.0.46",
+    "@ffmpeg/ffmpeg": "0.12.15",
+    "@ffmpeg/core": "0.12.10",
+    "mammoth": "1.13.0",
+    "xlsx": "0.18.5",
+    "tesseract.js": "7.0.0"
+  },
+  "devDependencies": {
+    "@types/heic-convert": "^2.1.1",
+    "@types/node": "^22.19.3",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.2",
+    "vite-plugin-pwa": "^1.2.0",
+    "vitest": "^4.0.8",
+    "@biomejs/biome": "2.6.9",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "packageManager": "npm@10.9.2",
+  "keywords": [
+    "file-converter",
+    "image-converter",
+    "video-converter",
+    "audio-converter",
+    "archive-converter",
+    "pdf",
+    "open-source",
+    "privacy",
+    "browser-pwa",
+    "mixed-batch-conversion",
+    "pdf-conversion",
+    "local-first",
+    "imagemagick-wasm",
+    "webassembly-image-conversion",
+    "runtime-format-detection",
+    "browser-image-codecs",
+    "magick-wasm",
+    "mixed-input-groups",
+    "browser-pdf-export",
+    "local-first-conversion",
+    "searchable-format-picker",
+    "per-format-output-selection",
+    "browser-pwa-workspace"
+  ],
+  "main": "desktop/main.js",
+  "build": {
+    "appId": "studio.halderdigital.anytoany",
+    "productName": "AnyToAny",
+    "artifactName": "AnyToAny-${version}-${arch}.${ext}",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "asar": true,
+    "npmRebuild": false,
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AnyToAny"
+    },
+    "extraResources": [
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "repository": {
+      "type": "git",
+      "url": "https://github.com/MrV3nomous/anytoany.git"
+    },
+    "homepage": "https://github.com/MrV3nomous/anytoany#readme",
+    "bugs": {
+      "url": "https://github.com/MrV3nomous/anytoany/issues"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MrV3nomous/anytoany.git"
+  },
+  "homepage": "https://github.com/MrV3nomous/anytoany#readme",
+  "bugs": {
+    "url": "https://github.com/MrV3nomous/anytoany/issues"
+  }
+}

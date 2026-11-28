@@ -1,0 +1,79 @@
+name: Bug report
+description: Report a reproducible problem in AnyToAny.
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Never attach confidential files, personal documents, credentials, or private data. For security vulnerabilities, follow SECURITY.md instead.
+  - type: input
+    id: version
+    attributes:
+      label: AnyToAny version
+      description: Include the version shown by the app or downloaded release.
+      placeholder: "0.9.4"
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: Build
+      options:
+        - Windows desktop (Electron)
+        - Browser / web app
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact steps that trigger the problem.
+      placeholder: "1. Open AnyToAny..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      validations:
+        required: true
+  - type: input
+    id: conversion
+    attributes:
+      label: Conversion details (if relevant)
+      description: Input format, output format, and approximate file size. Do not share private files.
+      placeholder: "PNG → JPG, about 4 MB"
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or relevant logs
+      description: Remove usernames, personal paths, tokens, and other sensitive information.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for a similar report.
+          required: true
+        - label: I have not included private documents, credentials, or sensitive information.
+          required: true

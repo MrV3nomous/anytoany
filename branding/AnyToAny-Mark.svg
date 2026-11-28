@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">AnyToAny</title>
+  <defs>
+    <linearGradient id="violet" x1="18" y1="18" x2="84" y2="62" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#536BFF"/>
+      <stop offset="1" stop-color="#9A45E8"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="25" y1="88" x2="108" y2="65" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#11C8E8"/>
+      <stop offset="1" stop-color="#2478FF"/>
+    </linearGradient>
+    <linearGradient id="coral" x1="78" y1="20" x2="104" y2="47" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FF785F"/>
+      <stop offset="1" stop-color="#F34D58"/>
+    </linearGradient>
+  </defs>
+  <path d="M19.5 62.5C12.2 50.2 13.7 34.5 24.8 23.7C35.7 13.1 51.8 11.3 65.2 17.7C72.8 21.3 79.1 27.2 83.8 34.4" fill="none" stroke="url(#violet)" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M77 21.2L101.7 25.4L91.8 47.1Z" fill="url(#coral)"/>
+  <path d="M108.4 65.1C115.1 77.5 111.1 93.3 99.2 103.1C87.4 112.8 70.4 113.8 57.4 106.7C50.5 102.9 44.8 97.2 40.5 90.4" fill="none" stroke="url(#cyan)" stroke-width="14.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M47.5 101.2L22.1 99.2L33.8 77.8Z" fill="#14C4E8"/>
+</svg>
