@@ -36,7 +36,7 @@
     "@ffmpeg/ffmpeg": "0.12.15",
     "@imagemagick/magick-wasm": "^0.0.46",
     "bmp-js": "^0.1.0",
-    "commander": "^14.0.2",
+    "commander": "^15.1.0",
     "fflate": "^0.8.2",
     "gifenc": "^1.0.3",
     "heic-convert": "^2.1.0",
