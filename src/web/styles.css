@@ -2650,12 +2650,14 @@
 }
 
 :where(.file-preview-placeholder small) {
+  display: block;
   max-width: 100%;
-  overflow: hidden;
   color: #9aa2a8;
   font-size: 8px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  text-align: center;
+  white-space: normal;
 }
 
 :where(.comparison-caption) {
@@ -3416,7 +3418,7 @@
   text-overflow: ellipsis;
   white-space: normal;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
 }
 
 :where(.file-card-name > span) {
@@ -5873,7 +5875,7 @@
   line-height: 1.35;
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
 }
 
 .app-shell .converted-preview-card .converted-preview-meta {
@@ -6627,7 +6629,6 @@
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  line-clamp: 2;
 }
 
 .app-shell .group-output-picker {
@@ -6863,4 +6864,1066 @@
   border-color: #d7dee8;
   background: #f1f3f6;
   color: #98a2b1;
+}
+
+/* Mobile workspace: use the full viewport width and keep actions in document flow. */
+@media (max-width: 760px) {
+  .app-shell {
+    width: 100%;
+    min-width: 0;
+    padding-inline: clamp(10px, 2.8vw, 18px);
+    padding-bottom: 24px;
+    overflow-x: clip;
+  }
+
+  .app-shell .topbar {
+    min-height: 58px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding-block: 9px;
+  }
+
+  .app-shell .topbar-right {
+    min-width: 0;
+    margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .app-shell .hero {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 15px;
+    padding-block: 27px 17px;
+  }
+
+  .app-shell .hero-copy-block,
+  .app-shell .hero-aside {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .app-shell .hero-aside {
+    max-width: none;
+  }
+
+  .app-shell .universal-dropzone {
+    width: auto;
+    min-width: 0;
+    min-height: 218px;
+    margin: 0;
+    padding: 24px 14px;
+  }
+
+  .app-shell .queue-toolbar {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding: 16px 14px;
+  }
+
+  .app-shell .queue-toolbar > div,
+  .app-shell .toolbar-actions {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .app-shell .toolbar-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .app-shell .toolbar-actions .quiet-button {
+    min-width: 0;
+    width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .batch-targets-panel,
+  .app-shell .conversion-options-row {
+    min-width: 0;
+    margin-inline: 0;
+  }
+
+  .app-shell .groups-list {
+    min-width: 0;
+    gap: 13px;
+    padding: 12px 0 16px;
+  }
+
+  .app-shell .file-group,
+  .app-shell .group-heading,
+  .app-shell .group-title-wrap,
+  .app-shell .group-title-copy,
+  .app-shell .group-output-picker,
+  .app-shell .group-output-heading-copy {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .app-shell .group-heading {
+    min-height: 0;
+    padding: 13px 12px;
+  }
+
+  .app-shell .group-title-wrap {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .app-shell .group-title-copy {
+    flex: 1 1 170px;
+  }
+
+  .app-shell .group-title-copy h3,
+  .app-shell .group-title-copy > span {
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .support-pill {
+    flex: 0 0 auto;
+  }
+
+  .app-shell .group-output-picker {
+    height: auto;
+    min-height: 0;
+    max-height: none;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    margin: 8px 0 10px;
+    padding: 12px;
+    overflow: visible;
+  }
+
+  .app-shell .group-output-heading {
+    min-height: 0;
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .app-shell .group-output-heading-copy > span {
+    display: block;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .group-output-heading .format-search {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .app-shell .codec-loading-note {
+    color: #77839a;
+    font-size: 9px;
+    line-height: 1.4;
+    font-weight: 650;
+  }
+
+  .app-shell .group-format-chips {
+    min-width: 0;
+    max-height: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    gap: 7px;
+    overflow: visible;
+  }
+
+  .app-shell .group-format-chips .format-chip,
+  .app-shell .group-format-chips .format-more-button {
+    min-width: 0;
+    max-width: 100%;
+    min-height: 38px;
+    flex: 0 1 auto;
+    white-space: normal;
+  }
+
+  .app-shell .group-format-chips .format-chip-label {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .group-output-actions {
+    min-height: 0;
+    max-height: none;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    gap: 10px;
+    overflow: visible;
+    padding-top: 11px;
+  }
+
+  .app-shell .group-output-selection-summary,
+  .app-shell .group-output-selected-tags {
+    min-width: 0;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .app-shell .group-output-actions .group-convert-button {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: auto;
+    min-height: 46px;
+    max-height: none;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    gap: 7px;
+    padding: 10px 12px;
+    font-size: 10px;
+    line-height: 1.25;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .app-shell :where(.group-output-actions .group-convert-button > span:first-child) {
+    min-width: 0;
+    font-size: inherit;
+    font-weight: inherit;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+
+  .app-shell .group-output-actions .group-convert-button strong,
+  .app-shell .group-output-actions .group-convert-button .group-convert-arrow {
+    flex: 0 0 auto;
+  }
+
+  .app-shell .file-cards-grid,
+  .app-shell .file-group > .file-cards-grid {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 11px;
+    padding: 10px 9px 12px;
+  }
+
+  .app-shell .file-card {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .app-shell .file-card-header {
+    min-width: 0;
+    min-height: 0;
+    height: auto;
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 12px;
+  }
+
+  .app-shell .file-card-header .file-card-name,
+  .app-shell .file-card-header .file-card-name strong,
+  .app-shell .file-card-header .file-card-name > span {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .file-card-status {
+    min-width: 0;
+    width: fit-content;
+    max-width: 100%;
+    flex: 0 1 auto;
+    order: 1;
+    margin-left: 0;
+    margin-right: auto;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .file-card:not(.is-audio) .file-comparison,
+  .app-shell .file-card.is-audio .file-comparison {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 9px;
+    padding: 10px;
+  }
+
+  .app-shell .comparison-connector {
+    display: none;
+  }
+
+  .app-shell .comparison-panel,
+  .app-shell .original-panel,
+  .app-shell .final-panel {
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    height: auto;
+    max-height: none;
+    overflow: hidden;
+  }
+
+  .app-shell .comparison-panel-heading,
+  .app-shell .original-panel .comparison-panel-heading,
+  .app-shell .final-panel .comparison-panel-heading {
+    min-width: 0;
+    min-height: 38px;
+    height: auto;
+    flex-wrap: wrap;
+    gap: 7px;
+    padding: 7px 9px;
+  }
+
+  .app-shell .original-panel-body {
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 104px) minmax(0, 1fr);
+    align-items: center;
+    gap: 9px;
+    padding: 9px;
+  }
+
+  .app-shell .original-panel-body .comparison-preview {
+    min-width: 0;
+    min-height: 78px;
+    max-height: 100px;
+  }
+
+  .app-shell .original-panel-body .file-preview-media,
+  .app-shell .original-panel-body .file-preview-placeholder {
+    min-height: 65px;
+    max-height: 86px;
+  }
+
+  .app-shell .original-panel-body .comparison-caption {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-size: 8px;
+    line-height: 1.4;
+  }
+
+  .app-shell .final-panel .converted-preview-list {
+    min-width: 0;
+    max-height: none;
+    overflow: visible;
+    overscroll-behavior: auto;
+  }
+
+  .app-shell .converted-preview-card {
+    min-width: 0;
+    grid-template-columns: 34px minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 6px;
+    padding: 6px;
+  }
+
+  .app-shell .converted-preview-card .converted-preview-info,
+  .app-shell .converted-preview-card .converted-preview-info strong {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    word-break: break-word;
+  }
+
+  .app-shell .file-card-actions,
+  .app-shell .file-output-picker {
+    min-width: 0;
+    height: auto;
+    min-height: 0;
+    max-height: none;
+    margin-inline: 9px;
+    padding: 11px;
+    overflow: visible;
+  }
+
+  .app-shell .file-output-picker {
+    position: static;
+    inset: auto;
+  }
+
+  .app-shell .file-group .file-card .file-output-toggle {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 42px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .file-output-summary {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 0;
+    max-height: none;
+    overflow: visible;
+    flex-wrap: wrap;
+  }
+
+  .app-shell .file-output-summary-main,
+  .app-shell .file-output-summary-label {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .app-shell .file-group .file-card .file-output-summary-targets {
+    width: 100%;
+    max-height: none;
+    overflow: visible;
+    flex-wrap: wrap;
+  }
+
+  .app-shell .file-card-action-buttons {
+    min-width: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+
+  .app-shell .file-card-action-buttons button,
+  .app-shell .use-group-outputs-button {
+    min-width: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* The former glassy sticky action dock consumed too much of the phone viewport. */
+  .app-shell .workspace-actions {
+    position: static;
+    inset: auto;
+    bottom: auto;
+    z-index: auto;
+    width: auto;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 11px;
+    margin: 12px 0 0;
+    border: 0;
+    border-top: 1px solid #e2e7e3;
+    border-radius: 0;
+    padding: 13px 0 0;
+    background: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .app-shell .workspace-status,
+  .app-shell .workspace-status > div,
+  .app-shell .primary-actions {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .app-shell .workspace-actions .workspace-status strong {
+    max-width: none;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .primary-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .app-shell .workspace-actions .primary-action,
+  .app-shell .workspace-actions .secondary-action {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    height: auto;
+    padding: 10px 13px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.3;
+  }
+}
+
+@media (max-width: 480px) {
+  .app-shell {
+    padding-inline: 9px;
+  }
+
+  .app-shell .brand {
+    max-width: 100%;
+  }
+
+  .app-shell .hero h1 {
+    font-size: clamp(31px, 9.4vw, 42px);
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .group-output-picker {
+    padding-inline: 10px;
+  }
+
+  .app-shell .group-output-actions .group-convert-button {
+    justify-content: center;
+    gap: 6px;
+    padding-inline: 9px;
+  }
+
+  .app-shell .original-panel-body {
+    grid-template-columns: minmax(0, 84px) minmax(0, 1fr);
+  }
+
+  .app-shell .file-card-action-buttons {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .converted-preview-card {
+    grid-template-columns: 34px minmax(0, 1fr) auto;
+    gap: 5px;
+    padding: 5px;
+  }
+
+  .app-shell .converted-preview-card .file-preview-media,
+  .app-shell .converted-preview-card .file-preview-placeholder {
+    width: 34px;
+    height: 32px;
+    min-height: 32px;
+    max-height: 32px;
+  }
+}
+
+@media (max-width: 360px) {
+  .app-shell {
+    padding-inline: 7px;
+  }
+
+  .app-shell .group-heading,
+  .app-shell .group-output-picker {
+    padding-inline: 9px;
+  }
+
+  .app-shell .group-output-actions .group-convert-button {
+    font-size: 9px;
+  }
+
+  .app-shell .original-panel-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .original-panel-body .comparison-preview {
+    max-width: 180px;
+    justify-self: center;
+  }
+}
+
+/* AnyToAny mobile layout and viewport corrections */
+@media (max-width: 900px) {
+  .app-shell {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    padding-inline: clamp(10px, 2.8vw, 18px);
+    padding-bottom: 24px;
+    overflow-x: clip;
+  }
+
+  .app-shell .topbar {
+    min-width: 0;
+    min-height: 58px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding-block: 9px;
+  }
+
+  .app-shell .topbar-right {
+    min-width: 0;
+    margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .app-shell .hero {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 15px;
+    padding-block: 27px 17px;
+  }
+
+  .app-shell .hero-copy-block,
+  .app-shell .hero-aside {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .app-shell .hero-aside {
+    max-width: none;
+  }
+
+  .app-shell .universal-dropzone {
+    width: auto;
+    min-width: 0;
+    min-height: 218px;
+    margin: 0;
+    padding: 24px 14px;
+  }
+
+  .app-shell .queue-toolbar {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding: 16px 14px;
+  }
+
+  .app-shell .queue-toolbar > div,
+  .app-shell .toolbar-actions {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .app-shell .toolbar-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .app-shell .group-output-actions {
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    max-height: none;
+    height: auto;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    gap: 8px;
+    overflow: visible;
+  }
+
+  .app-shell .group-output-actions > span {
+    min-width: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .group-output-actions .group-convert-button {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    justify-items: stretch;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 46px;
+    max-height: none;
+    height: auto;
+    flex: 0 1 auto;
+    gap: 8px;
+    padding: 10px 12px;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.25;
+  }
+
+  .app-shell :where(.group-output-actions .group-convert-button > span:first-child) {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell
+    :where(
+      .group-output-actions .group-convert-button > strong,
+      .group-output-actions .group-convert-button > span:last-child
+    ) {
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  .app-shell .file-group > .file-cards-grid,
+  .app-shell .file-group .file-cards-grid {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .file-card:not(.is-audio) .file-comparison,
+  .app-shell .file-card.is-audio .file-comparison {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 9px;
+    padding: 10px;
+  }
+
+  .app-shell .comparison-connector {
+    display: none;
+  }
+
+  .app-shell .comparison-panel,
+  .app-shell .original-panel,
+  .app-shell .final-panel {
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    height: auto;
+    max-height: none;
+    overflow: hidden;
+  }
+
+  .app-shell .comparison-panel-heading,
+  .app-shell .original-panel .comparison-panel-heading,
+  .app-shell .final-panel .comparison-panel-heading {
+    min-width: 0;
+    min-height: 38px;
+    height: auto;
+    flex-wrap: wrap;
+    gap: 7px;
+    padding: 7px 9px;
+  }
+
+  .app-shell .original-panel-body {
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 104px) minmax(0, 1fr);
+    align-items: center;
+    gap: 9px;
+    padding: 9px;
+  }
+
+  .app-shell .original-panel-body .comparison-preview {
+    min-width: 0;
+    min-height: 78px;
+    max-height: 100px;
+  }
+
+  .app-shell .original-panel-body .file-preview-media,
+  .app-shell .original-panel-body .file-preview-placeholder {
+    min-height: 65px;
+    max-height: 86px;
+  }
+
+  .app-shell .original-panel-body .comparison-caption {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-size: 8px;
+  }
+
+  .app-shell .final-panel .converted-preview-list {
+    min-width: 0;
+    max-height: none;
+    overflow: visible;
+    overscroll-behavior: auto;
+  }
+
+  .app-shell .converted-preview-card {
+    min-width: 0;
+    grid-template-columns: 34px minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 6px;
+    padding: 6px;
+  }
+
+  .app-shell .converted-preview-card .converted-preview-info,
+  .app-shell .converted-preview-card .converted-preview-info strong {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    word-break: break-word;
+  }
+
+  .app-shell .file-card-actions,
+  .app-shell .file-output-picker {
+    min-width: 0;
+    height: auto;
+    min-height: 0;
+    max-height: none;
+    margin-inline: 9px;
+    padding: 11px;
+    overflow: visible;
+  }
+
+  .app-shell .file-output-picker {
+    position: static;
+    inset: auto;
+  }
+
+  .app-shell .file-card-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    gap: 9px;
+    margin: 0;
+    padding: 11px 12px 13px;
+  }
+
+  .app-shell .file-output-summary {
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .app-shell .file-output-summary-main,
+  .app-shell .file-output-summary-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .file-card-action-buttons {
+    min-width: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+
+  .app-shell .file-card-action-buttons button,
+  .app-shell .use-group-outputs-button {
+    min-width: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .workspace-actions {
+    position: static;
+    inset: auto;
+    bottom: auto;
+    z-index: auto;
+    transform: none;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 11px;
+    margin: 12px 0 0;
+    border: 0;
+    border-top: 1px solid #e2e7e3;
+    border-radius: 0;
+    padding: 13px 0 0;
+    background: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .app-shell .workspace-status,
+  .app-shell .workspace-status > div,
+  .app-shell .primary-actions {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .app-shell .workspace-actions .workspace-status strong {
+    max-width: none;
+    overflow-wrap: anywhere;
+  }
+
+  .app-shell .primary-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .app-shell .workspace-actions .primary-action,
+  .app-shell .workspace-actions .secondary-action {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    height: auto;
+    padding: 10px 13px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.3;
+  }
+}
+
+@media (max-width: 560px) {
+  .app-shell {
+    padding-inline: 9px;
+  }
+
+  .app-shell .toolbar-actions,
+  .app-shell .primary-actions,
+  .app-shell .file-card-action-buttons {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .group-output-actions .group-convert-button {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    padding-inline: 9px;
+    text-align: center;
+  }
+
+  .app-shell :where(.group-output-actions .group-convert-button > span:first-child) {
+    grid-column: 1 / -1;
+    text-align: center;
+  }
+
+  .app-shell .group-output-actions .group-convert-button > strong {
+    justify-self: end;
+  }
+
+  .app-shell .group-output-actions .group-convert-button > span:last-child {
+    justify-self: start;
+  }
+
+  .app-shell .original-panel-body {
+    grid-template-columns: minmax(0, 84px) minmax(0, 1fr);
+  }
+
+  .app-shell .file-card-action-buttons {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .converted-preview-card {
+    grid-template-columns: 34px minmax(0, 1fr) auto;
+    gap: 5px;
+    padding: 5px;
+  }
+
+  .app-shell .converted-preview-card .file-preview-media,
+  .app-shell .converted-preview-card .file-preview-placeholder {
+    width: 34px;
+    height: 32px;
+    min-height: 32px;
+    max-height: 32px;
+  }
+}
+
+@media (max-width: 360px) {
+  .app-shell {
+    padding-inline: 7px;
+  }
+
+  .app-shell .group-heading,
+  .app-shell .group-output-picker {
+    padding-inline: 9px;
+  }
+
+  .app-shell .group-output-actions .group-convert-button {
+    font-size: 10px;
+    padding-inline: 8px;
+  }
+
+  .app-shell .original-panel-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .original-panel-body .comparison-preview {
+    max-width: 180px;
+    justify-self: center;
+  }
+}
+
+/* Conversion actions remain in normal document flow at the bottom of the workspace. */
+.app-shell.has-queued-files {
+  padding-bottom: 48px;
+}
+
+.app-shell .workspace-actions {
+  position: static;
+  inset: auto;
+  transform: none;
+  z-index: auto;
+  width: min(100%, 1120px);
+  max-width: 100%;
+  margin: 28px auto 18px;
+  padding: 16px 18px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  border: 1px solid rgb(219 227 240 / 94%);
+  border-radius: 17px;
+  background: rgb(255 255 255 / 96%);
+  box-shadow: 0 8px 26px rgb(26 39 69 / 8%);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.app-shell .workspace-actions .workspace-status {
+  min-width: 0;
+  width: auto;
+  max-width: none;
+}
+
+.app-shell .workspace-actions .primary-actions {
+  display: flex;
+  width: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0;
+}
+
+.app-shell .workspace-actions .primary-action,
+.app-shell .workspace-actions .secondary-action {
+  width: auto;
+  min-width: 132px;
+  min-height: 42px;
+  padding: 9px 14px;
+  white-space: nowrap;
+}
+
+.app-shell .workspace-actions .packing-note {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .app-shell .workspace-actions {
+    position: static;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    width: 100%;
+    margin: 22px auto 12px;
+    padding: 13px 12px;
+    border-radius: 15px;
+  }
+
+  .app-shell .workspace-actions .workspace-status {
+    max-width: none;
+  }
+
+  .app-shell .workspace-actions .primary-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .app-shell .workspace-actions .primary-action,
+  .app-shell .workspace-actions .secondary-action {
+    width: 100%;
+    min-width: 0;
+    min-height: 42px;
+    padding: 9px 8px;
+    font-size: 10px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 360px) {
+  .app-shell .workspace-actions {
+    padding: 10px 9px;
+  }
+
+  .app-shell .workspace-actions .primary-actions {
+    gap: 6px;
+  }
+
+  .app-shell .workspace-actions .primary-action,
+  .app-shell .workspace-actions .secondary-action {
+    padding-inline: 6px;
+    font-size: 9px;
+  }
 }

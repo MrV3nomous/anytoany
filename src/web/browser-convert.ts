@@ -34,6 +34,71 @@ let nextId = 1;
 let imageFormatsPromise: Promise<BrowserImageFormatCapability[]> | null = null;
 const pending = new Map<number, PendingTask>();
 
+const IMAGE_FORMAT_CACHE_KEY = "anytoany:image-formats:v1";
+const IMAGE_FORMAT_CACHE_VERSION = 1;
+const IMAGE_FORMAT_CACHE_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
+
+function isCachedImageFormat(value: unknown): value is BrowserImageFormatCapability {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const format = value as Record<string, unknown>;
+  return (
+    typeof format.format === "string" &&
+    typeof format.moduleFormat === "string" &&
+    typeof format.label === "string" &&
+    typeof format.extension === "string" &&
+    Array.isArray(format.extensions) &&
+    format.extensions.every((extension) => typeof extension === "string") &&
+    typeof format.mimeType === "string" &&
+    typeof format.description === "string" &&
+    typeof format.supportsReading === "boolean" &&
+    typeof format.supportsWriting === "boolean" &&
+    typeof format.supportsMultipleFrames === "boolean"
+  );
+}
+
+function readCachedImageFormats(): BrowserImageFormatCapability[] | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.localStorage.getItem(IMAGE_FORMAT_CACHE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const entry = parsed as Record<string, unknown>;
+    const now = Date.now();
+    if (
+      entry.version !== IMAGE_FORMAT_CACHE_VERSION ||
+      typeof entry.savedAt !== "number" ||
+      !Number.isFinite(entry.savedAt) ||
+      entry.savedAt > now ||
+      now - entry.savedAt > IMAGE_FORMAT_CACHE_MAX_AGE ||
+      !Array.isArray(entry.formats) ||
+      entry.formats.length === 0 ||
+      !entry.formats.every(isCachedImageFormat)
+    ) {
+      return null;
+    }
+    return entry.formats;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedImageFormats(formats: BrowserImageFormatCapability[]): void {
+  try {
+    if (typeof window === "undefined" || formats.length === 0) return;
+    window.localStorage.setItem(
+      IMAGE_FORMAT_CACHE_KEY,
+      JSON.stringify({
+        version: IMAGE_FORMAT_CACHE_VERSION,
+        savedAt: Date.now(),
+        formats,
+      }),
+    );
+  } catch {
+    // Private browsing, storage quotas, and disabled storage must not block conversion.
+  }
+}
+
 function rejectPending(error: Error): void {
   for (const task of pending.values()) task.reject(error);
   pending.clear();
@@ -108,40 +173,59 @@ export async function convertInBrowser(
 
 export function detectBrowserImageFormats(): Promise<BrowserImageFormatCapability[]> {
   if (!imageFormatsPromise) {
-    imageFormatsPromise = requestWorker({ type: "image-formats" })
-      .then((response) => response.formats ?? [])
-      .catch((error: unknown) => {
-        imageFormatsPromise = null;
-        throw error;
-      });
+    const cachedFormats = readCachedImageFormats();
+    imageFormatsPromise = cachedFormats
+      ? Promise.resolve(cachedFormats)
+      : requestWorker({ type: "image-formats" })
+          .then((response) => {
+            const formats = response.formats ?? [];
+            writeCachedImageFormats(formats);
+            return formats;
+          })
+          .catch((error: unknown) => {
+            imageFormatsPromise = null;
+            throw error;
+          });
   }
   return imageFormatsPromise;
 }
 
-export async function detectBrowserImageEncoders(): Promise<string[]> {
-  const canvas =
-    typeof OffscreenCanvas !== "undefined"
-      ? new OffscreenCanvas(1, 1)
-      : Object.assign(document.createElement("canvas"), { width: 1, height: 1 });
-  const types = ["jpg", "png", "webp", "avif"] as const;
-  const mime: Record<(typeof types)[number], string> = {
-    jpg: "image/jpeg",
-    png: "image/png",
-    webp: "image/webp",
-    avif: "image/avif",
-  };
-  const output: string[] = [];
-  for (const type of types) {
-    try {
-      let blob: Blob | null;
-      if (typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas)
-        blob = await canvas.convertToBlob({ type: mime[type] });
-      else
-        blob = await new Promise<Blob | null>((resolve) =>
-          (canvas as HTMLCanvasElement).toBlob(resolve, mime[type]),
-        );
-      if (blob?.type === mime[type]) output.push(type);
-    } catch {}
+let imageEncodersPromise: Promise<string[]> | null = null;
+
+export function detectBrowserImageEncoders(): Promise<string[]> {
+  if (!imageEncodersPromise) {
+    imageEncodersPromise = (async () => {
+      const useOffscreenCanvas = typeof OffscreenCanvas !== "undefined";
+      const types = ["jpg", "png", "webp", "avif"] as const;
+      const mime: Record<(typeof types)[number], string> = {
+        jpg: "image/jpeg",
+        png: "image/png",
+        webp: "image/webp",
+        avif: "image/avif",
+      };
+      const supported = await Promise.all(
+        types.map(async (type) => {
+          try {
+            const canvas = useOffscreenCanvas
+              ? new OffscreenCanvas(1, 1)
+              : Object.assign(document.createElement("canvas"), { width: 1, height: 1 });
+            const blob =
+              useOffscreenCanvas && canvas instanceof OffscreenCanvas
+                ? await canvas.convertToBlob({ type: mime[type] })
+                : await new Promise<Blob | null>((resolve) =>
+                    (canvas as HTMLCanvasElement).toBlob(resolve, mime[type]),
+                  );
+            return blob?.type === mime[type] ? type : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      return supported.filter((type): type is (typeof types)[number] => type !== null);
+    })().catch((error: unknown) => {
+      imageEncodersPromise = null;
+      throw error;
+    });
   }
-  return output;
+  return imageEncodersPromise;
 }

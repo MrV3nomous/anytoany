@@ -264,6 +264,15 @@ function useObjectUrl(blob: Blob, enabled: boolean): string {
 
 function FilePreview({ blob, label, extension }: { blob: Blob; label: string; extension: string }) {
   const previewable = /^(image|video|audio)\//i.test(blob.type);
+  const normalizedExtension = extension.replace(/^\./, "").toLowerCase();
+  const isDocumentFile =
+    /^(docm?|docx|dotx?|odt|rtf|txt|md|markdown|pdf|csv|tsv|xlsm?|xlsx|ods|pptm?|pptx|odp|epub|mobi|html?|xml|json|ya?ml)$/i.test(
+      normalizedExtension,
+    ) ||
+    /^(application\/(pdf|msword|vnd\.openxmlformats-officedocument\.|vnd\.oasis\.opendocument)|text\/)/i.test(
+      blob.type,
+    );
+  const placeholderDetail = isDocumentFile ? "Document file" : blob.type || "Local file";
   const url = useObjectUrl(blob, previewable);
   const [failedBlob, setFailedBlob] = useState<Blob | null>(null);
   const mediaFailed = failedBlob === blob;
@@ -312,8 +321,8 @@ function FilePreview({ blob, label, extension }: { blob: Blob; label: string; ex
 
   return (
     <div className="file-preview-placeholder" aria-hidden="true">
-      <span>{extension.replace(/^\./, "").slice(0, 6).toUpperCase() || "FILE"}</span>
-      <small>{blob.type || "Local file"}</small>
+      <span>{normalizedExtension.slice(0, 6).toUpperCase() || "FILE"}</span>
+      <small>{placeholderDetail}</small>
     </div>
   );
 }
@@ -758,69 +767,199 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const effectGroupsSignature = groupsSignature;
-    void (async () => {
-      const initialGroups = groupsRef.current;
-      const hasImageGroups = initialGroups.some(
-        (group) =>
-          (group.family === "image" || group.family === "pdf") && group.support === "browser",
-      );
-      let imageFormats: Awaited<ReturnType<typeof detectBrowserImageFormats>> = [];
-      let codecError = "";
-      setImageCodecLoading(hasImageGroups);
-      if (hasImageGroups) {
-        try {
-          imageFormats = await detectBrowserImageFormats();
-        } catch (error) {
-          codecError = error instanceof Error ? error.message : String(error);
-        }
+    const initialGroups = groupsRef.current;
+    const hasImageGroups = initialGroups.some(
+      (group) =>
+        (group.family === "image" || group.family === "pdf") && group.support === "browser",
+    );
+    const fastImageExtensions = [
+      ".jpg",
+      ".jpeg",
+      ".jpe",
+      ".jfif",
+      ".jif",
+      ".pjpeg",
+      ".pjp",
+      ".png",
+      ".apng",
+      ".webp",
+      ".gif",
+      ".bmp",
+      ".tif",
+      ".tiff",
+      ".heic",
+      ".heif",
+      ".hif",
+      ".heifs",
+    ];
+    const fastImageMimeTypes = new Set([
+      "image/jpeg",
+      "image/jpg",
+      "image/pjpeg",
+      "image/png",
+      "image/x-png",
+      "image/webp",
+      "image/gif",
+      "image/bmp",
+      "image/x-ms-bmp",
+      "image/tiff",
+      "image/tif",
+      "image/heic",
+      "image/heif",
+      "image/avif",
+    ]);
+    const canUseFastImageTargets = (files: readonly File[]) =>
+      files.length > 0 &&
+      files.every((file) => {
+        const name = file.name.toLowerCase();
+        const mime = file.type.toLowerCase().split(";")[0].trim();
+        return (
+          fastImageExtensions.some((extension) => name.endsWith(extension)) ||
+          fastImageMimeTypes.has(mime)
+        );
+      });
+    const initialTargets: Record<string, BrowserTarget[]> = {};
+
+    // Render useful formats immediately. Rare image formats start with a safe
+    // inspection option while the extended codec catalogue is discovered.
+    for (const group of initialGroups) {
+      const files = group.items.map((item) => item.file);
+      const options = getBrowserTargets(group.family, group.support, files, [], []);
+      initialTargets[group.key] =
+        group.family === "image" && !canUseFastImageTargets(files)
+          ? options.filter((target) => target.id === "inspect-txt")
+          : options;
+    }
+
+    setTargetsByGroup(initialTargets);
+    setImageCodecError("");
+    setImageCodecLoading(hasImageGroups);
+    setSelectedTargets((current) => {
+      const nextSelected = { ...current };
+      for (const group of initialGroups) {
+        const options = initialTargets[group.key] ?? [];
+        const files = group.items.map((item) => item.file);
+        const deferredImage = group.family === "image" && !canUseFastImageTargets(files);
+        const hasCurrentSelection = Object.hasOwn(current, group.key);
+        // Do not auto-select the temporary inspection option. The full codec
+        // catalogue will choose the proper image default when it is available.
+        if (deferredImage) continue;
+        const rememberedBatchTargets = batchTargets[browserBatchKeyForFamily(group.family)] ?? [];
+        const currentTargets = current[group.key] ?? [];
+        const validBatchTargets = rememberedBatchTargets.filter((id) =>
+          options.some((option) => option.id === id),
+        );
+        const validCurrentTargets = currentTargets.filter((id) =>
+          options.some((option) => option.id === id),
+        );
+        const preferredDefault = orderTargetsForFamily(group.family, options)[0]?.id;
+        nextSelected[group.key] = validBatchTargets.length
+          ? validBatchTargets
+          : hasCurrentSelection
+            ? validCurrentTargets
+            : preferredDefault
+              ? [preferredDefault]
+              : [];
       }
-      const encoders = hasImageGroups ? await detectBrowserImageEncoders() : [];
+      return nextSelected;
+    });
+
+    if (!hasImageGroups) {
+      setImageCodecLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    void (async () => {
+      let codecError = "";
+      const imageFormatsPromise = detectBrowserImageFormats().catch((error: unknown) => {
+        codecError = error instanceof Error ? error.message : String(error);
+        return [];
+      });
+      const encodersPromise = detectBrowserImageEncoders().catch(() => [] as string[]);
+      const [imageFormats, encoders] = await Promise.all([imageFormatsPromise, encodersPromise]);
       if (!active || effectGroupsSignature !== groupsSignatureRef.current) return;
+
       const nextTargets: Record<string, BrowserTarget[]> = {};
       for (const group of groupsRef.current) {
-        const options = getBrowserTargets(
-          group.family,
-          group.support,
-          group.items.map((item) => item.file),
-          encoders,
-          imageFormats,
-        );
+        const files = group.items.map((item) => item.file);
+        let options = getBrowserTargets(group.family, group.support, files, encoders, imageFormats);
+        if (group.family === "image" && canUseFastImageTargets(files)) {
+          const immediateOptions = getBrowserTargets(
+            group.family,
+            group.support,
+            files,
+            encoders,
+            [],
+          );
+          const immediateExtensions = new Set(
+            immediateOptions.map((target) => target.extension.toLowerCase()),
+          );
+          // Keep the quick native targets in place so a selection made while
+          // ImageMagick loads does not disappear or needlessly restart conversion.
+          options = [
+            ...immediateOptions,
+            ...options.filter((target) => !immediateExtensions.has(target.extension.toLowerCase())),
+          ];
+        }
         nextTargets[group.key] = options;
       }
       if (!active || effectGroupsSignature !== groupsSignatureRef.current) return;
+
       setTargetsByGroup(nextTargets);
       setImageCodecError(codecError);
       setImageCodecLoading(false);
       setSelectedTargets((current) => {
         const nextSelected: Record<string, string[]> = {};
+        const aliases: Record<string, string> = {
+          "pdf-png": "pdf-pages:png",
+          "pdf-jpg": "pdf-pages:jpeg",
+        };
         for (const group of groupsRef.current) {
           const options = nextTargets[group.key] ?? [];
+          const previousOptions = initialTargets[group.key] ?? [];
+          const resolveAvailableId = (id: string): string | undefined => {
+            if (options.some((option) => option.id === id)) return id;
+            const alias = aliases[id];
+            if (alias && options.some((option) => option.id === alias)) return alias;
+            const previous = previousOptions.find((option) => option.id === id);
+            if (!previous) return undefined;
+            return options.find(
+              (option) => option.extension.toLowerCase() === previous.extension.toLowerCase(),
+            )?.id;
+          };
           const rememberedBatchTargets = batchTargets[browserBatchKeyForFamily(group.family)] ?? [];
+          const validBatchTargets = rememberedBatchTargets
+            .map(resolveAvailableId)
+            .filter((id): id is string => Boolean(id));
           const currentTargets = current[group.key] ?? [];
-          const validBatchTargets = rememberedBatchTargets.filter((id) =>
-            options.some((option) => option.id === id),
-          );
-          const validCurrentTargets = currentTargets.filter((id) =>
-            options.some((option) => option.id === id),
-          );
+          const validCurrentTargets = currentTargets
+            .map(resolveAvailableId)
+            .filter((id): id is string => Boolean(id));
           const hasCurrentSelection = Object.hasOwn(current, group.key);
           const preferredDefault = orderTargetsForFamily(group.family, options)[0]?.id;
           nextSelected[group.key] = validBatchTargets.length
-            ? validBatchTargets
+            ? [...new Set(validBatchTargets)]
             : hasCurrentSelection
-              ? validCurrentTargets
+              ? [...new Set(validCurrentTargets)]
               : preferredDefault
                 ? [preferredDefault]
                 : [];
         }
         return nextSelected;
       });
+      if (codecError) {
+        setNotice(
+          "Extended image formats could not be loaded. Common browser outputs remain available where supported.",
+        );
+      }
     })().catch((error: unknown) => {
       if (!active) return;
       setImageCodecLoading(false);
       setImageCodecError(error instanceof Error ? error.message : String(error));
       setNotice(
-        "The local browser codec engine could not be initialised. Basic browser image outputs may still be available.",
+        "The local browser codec engine could not be initialised. Common browser image outputs may still be available.",
       );
     });
     return () => {
@@ -1652,7 +1791,7 @@ export default function App() {
 
   return (
     <main
-      className={`app-shell mode-${mode} ${dragging ? "is-page-dragging" : ""}`}
+      className={`app-shell mode-${mode} ${dragging ? "is-page-dragging" : ""} ${queue.length > 0 ? "has-queued-files" : ""}`}
       data-theme="studio"
       id="top"
       onDragOver={handlePageDragOver}
@@ -2049,6 +2188,16 @@ export default function App() {
                                 Choose one or more formats. Selected files convert automatically
                                 unless you customize a file.
                               </span>
+                              {(group.family === "image" || group.family === "pdf") &&
+                                imageCodecLoading && (
+                                  <span className="codec-loading-note">
+                                    {group.family === "image" &&
+                                    targets.length === 1 &&
+                                    targets[0].id === "inspect-txt"
+                                      ? "Checking extended image support…"
+                                      : "Common outputs are ready · extended formats are loading…"}
+                                  </span>
+                                )}
                             </div>
                             {mode === "advanced" && targets.length > 10 && (
                               <input
@@ -2304,10 +2453,8 @@ export default function App() {
                                       />
                                     </div>
                                     <div className="comparison-caption">
-                                      <strong>{item.file.name}</strong>
-                                      <span>
-                                        {formatBytes(item.file.size)} · Original kept unchanged
-                                      </span>
+                                      <strong>Original file</strong>
+                                      <span>{formatBytes(item.file.size)} · Kept unchanged</span>
                                     </div>
                                   </div>
                                 </section>
