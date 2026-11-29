@@ -29,7 +29,8 @@
     "desktop:build": "npm run typecheck && vite build --mode desktop",
     "desktop:pack": "npm run desktop:build && electron-builder --win dir",
     "desktop:dist": "npm run desktop:build && electron-builder --win nsis",
-    "desktop:portable": "npm run desktop:build && electron-builder --win portable"
+    "desktop:portable": "npm run desktop:build && electron-builder --win portable",
+    "desktop:store": "npm run desktop:build && electron-builder --win appx --x64"
   },
   "dependencies": {
     "@ffmpeg/core": "0.12.10",
@@ -138,13 +139,15 @@
         "to": "icon.png"
       }
     ],
-    "repository": {
-      "type": "git",
-      "url": "https://github.com/MrV3nomous/anytoany.git"
-    },
-    "homepage": "https://github.com/MrV3nomous/anytoany#readme",
-    "bugs": {
-      "url": "https://github.com/MrV3nomous/anytoany/issues"
+    "appx": {
+      "applicationId": "AnyToAny",
+      "identityName": "HalderDigitalStudio.AnyToAny",
+      "publisher": "CN=E71EF886-49A9-4EFE-8943-77ADCF1C0D90",
+      "publisherDisplayName": "Halder Digital Studio",
+      "displayName": "Any To Any",
+      "languages": [
+        "en-US"
+      ]
     }
   },
   "repository": {
