@@ -30,6 +30,7 @@ jobs:
       - run: npm run build
 
   electron-windows-package:
+    name: Validate on Windows
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
