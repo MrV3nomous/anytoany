@@ -1,7 +1,8 @@
-import { access, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Command } from "commander";
+import { commitStagedOutput, createOutputStagingDirectory } from "./output.js";
 import { requireExecutable, runLocal } from "./process.js";
 
 const CREATE_FORMATS: Record<string, { type: string; extension: string; wrappedTar?: string }> = {
@@ -27,32 +28,176 @@ function parseArchiveListing(text: string): ArchiveLimits {
   const blocks = listing.split(/\r?\n(?=Path = )/g).filter((block) => /^Path = /m.test(block));
   const entries = blocks.length;
   let totalBytes = 0;
+  const paths = new Set<string>();
   for (const block of blocks) {
     const entryPath = block.match(/^Path = (.*)$/m)?.[1]?.trim();
     if (!entryPath) continue;
+    const normalized = entryPath.replace(/\\/g, "/");
+    const segments = normalized.split("/").filter(Boolean);
     if (
+      !normalized ||
+      normalized.includes("\0") ||
       path.isAbsolute(entryPath) ||
-      /^[a-z]:/i.test(entryPath) ||
-      entryPath.startsWith("\\") ||
-      entryPath.startsWith("/")
+      /^[a-z]:/i.test(normalized) ||
+      normalized.startsWith("/") ||
+      segments.some((segment) => segment === "..")
     ) {
       throw new Error(
-        `Archive contains an absolute path (${entryPath}). Extraction was blocked for safety.`,
+        `Archive contains an unsafe path (${entryPath}). Extraction was blocked for safety.`,
       );
     }
-    const segments = entryPath.replace(/\\/g, "/").split("/");
-    if (segments.includes(".."))
-      throw new Error(
-        `Archive contains a parent-directory path (${entryPath}). Extraction was blocked for safety.`,
-      );
+    if (
+      segments.some(
+        (segment) =>
+          /[:<>"|?*]/.test(segment) ||
+          /[. ]$/.test(segment) ||
+          /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(segment),
+      )
+    )
+      throw new Error(`Archive contains a path that is not safe on Windows (${entryPath}).`);
+    const isDirectory = /^Folder = \+$/m.test(block) || /\/$/.test(normalized);
+    const pathKey = segments.join("/").toLocaleLowerCase("en-US");
+    if (pathKey && paths.has(pathKey))
+      throw new Error(`Archive contains duplicate or case-colliding paths (${entryPath}).`);
+    if (pathKey) paths.add(pathKey);
     if (/^(Symbolic Link|Hard Link) = /m.test(block))
       throw new Error(
         `Archive contains a link entry (${entryPath}). Link extraction is blocked for safety.`,
       );
     const size = Number(block.match(/^Size = (\d+)$/m)?.[1] ?? 0);
-    if (Number.isFinite(size)) totalBytes += size;
+    if (Number.isFinite(size) && !isDirectory) totalBytes += size;
   }
   return { entries, bytes: totalBytes };
+}
+
+interface ExtractedArchiveFile {
+  stagedPath: string;
+  outputPath: string;
+  size: number;
+}
+
+async function collectExtractedFiles(
+  stagingDirectory: string,
+  outputDirectory: string,
+  limits: ArchiveLimits,
+): Promise<{ files: ExtractedArchiveFile[]; directories: string[] }> {
+  const files: ExtractedArchiveFile[] = [];
+  const directories: string[] = [];
+  let totalBytes = 0;
+  async function visit(current: string): Promise<void> {
+    const entries = await readdir(current, { withFileTypes: true });
+    for (const entry of entries) {
+      const stagedPath = path.join(current, entry.name);
+      const relative = path.relative(stagingDirectory, stagedPath);
+      const outputPath = path.resolve(outputDirectory, relative);
+      const outputRelative = path.relative(outputDirectory, outputPath);
+      if (
+        outputRelative === ".." ||
+        outputRelative.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(outputRelative)
+      )
+        throw new Error("The extracted archive contains a path outside the destination directory.");
+      if (entry.isSymbolicLink())
+        throw new Error(`Archive extraction produced a symbolic link: ${relative}`);
+      if (entry.isDirectory()) {
+        directories.push(outputPath);
+        await visit(stagedPath);
+        continue;
+      }
+      if (!entry.isFile())
+        throw new Error(`Archive extraction produced an unsupported entry: ${relative}`);
+      const info = await lstat(stagedPath);
+      if (!info.isFile())
+        throw new Error(`Archive extraction produced a non-regular file: ${relative}`);
+      totalBytes += info.size;
+      if (files.length + 1 > limits.entries || totalBytes > limits.bytes)
+        throw new Error("The extracted archive exceeded its verified entry or size limits.");
+      files.push({ stagedPath, outputPath, size: info.size });
+    }
+  }
+  await visit(stagingDirectory);
+  return { files, directories };
+}
+
+async function assertSafeDestinationParents(root: string, destination: string): Promise<void> {
+  const resolvedRoot = path.resolve(root);
+  const resolvedParent = path.dirname(path.resolve(destination));
+  const relative = path.relative(resolvedRoot, resolvedParent);
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+    throw new Error("Archive destination resolves outside the selected extraction folder.");
+  let current = resolvedRoot;
+  const rootInfo = await lstat(current);
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory())
+    throw new Error("The extraction destination cannot be a symbolic link or non-directory.");
+  for (const segment of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment);
+    try {
+      const info = await lstat(current);
+      if (info.isSymbolicLink() || !info.isDirectory())
+        throw new Error(`The extraction destination contains an unsafe parent path: ${current}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+      throw error;
+    }
+  }
+}
+
+async function extractArchiveSafely(
+  archiver: string,
+  source: string,
+  output: string,
+  overwrite: boolean,
+  limits: ArchiveLimits,
+): Promise<{ written: number; skipped: number }> {
+  const parentDirectory = path.dirname(output);
+  await mkdir(parentDirectory, { recursive: true });
+  let outputInfo: Awaited<ReturnType<typeof stat>> | null = null;
+  try {
+    outputInfo = await stat(output);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (outputInfo && !outputInfo.isDirectory())
+    throw new Error("The extraction destination exists and is not a directory.");
+  const stagingDirectory = await mkdtemp(path.join(parentDirectory, ".anytoany-extract-"));
+  let moved = false;
+  try {
+    await runLocal(
+      archiver,
+      ["x", source, `-o${stagingDirectory}`, "-y"],
+      4 * 60 * 60 * 1000,
+      64 * 1024 * 1024,
+    );
+    const collected = await collectExtractedFiles(stagingDirectory, output, limits);
+    if (!outputInfo) {
+      await rename(stagingDirectory, output);
+      moved = true;
+      return { written: collected.files.length, skipped: 0 };
+    }
+    for (const directory of collected.directories)
+      await assertSafeDestinationParents(output, path.join(directory, ".keep"));
+    for (const file of collected.files) await assertSafeDestinationParents(output, file.outputPath);
+    for (const directory of collected.directories) await mkdir(directory, { recursive: true });
+    let written = 0;
+    let skipped = 0;
+    for (const file of collected.files) {
+      if (!overwrite) {
+        try {
+          await access(file.outputPath);
+          skipped += 1;
+          continue;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      await mkdir(path.dirname(file.outputPath), { recursive: true });
+      await commitStagedOutput(file.stagedPath, file.outputPath, overwrite);
+      written += 1;
+    }
+    return { written, skipped };
+  } finally {
+    if (!moved) await rm(stagingDirectory, { recursive: true, force: true });
+  }
 }
 
 async function verifyArchive(
@@ -60,7 +205,7 @@ async function verifyArchive(
   input: string,
   maxEntries: number,
   maxGb: number,
-): Promise<void> {
+): Promise<ArchiveLimits> {
   const listing = await runLocal(archiver, ["l", "-slt", input], 120_000, 64 * 1024 * 1024);
   const limits = parseArchiveListing(listing.stdout);
   if (limits.entries > maxEntries)
@@ -72,6 +217,7 @@ async function verifyArchive(
     throw new Error(
       `Archive expands to ${(limits.bytes / 1024 / 1024 / 1024).toFixed(2)} GB; configured safety limit is ${maxGb} GB.`,
     );
+  return limits;
 }
 
 async function ensureOutputAvailable(output: string, overwrite: boolean): Promise<void> {
@@ -93,14 +239,20 @@ async function createIso(
   const xorriso = await requireExecutable(["xorriso.exe", "xorriso"], "xorriso", ["-version"]);
   await mkdir(path.dirname(output), { recursive: true });
   await ensureOutputAvailable(output, overwrite);
-  if (overwrite) await rm(output, { force: true });
-  await runLocal(
-    xorriso,
-    ["-as", "mkisofs", "-o", output, "-J", "-R", ...inputs],
-    60 * 60 * 1000,
-    32 * 1024 * 1024,
-    cwd,
-  );
+  const stagingDirectory = await createOutputStagingDirectory(path.dirname(output));
+  const stagedOutput = path.join(stagingDirectory, path.basename(output));
+  try {
+    await runLocal(
+      xorriso,
+      ["-as", "mkisofs", "-o", stagedOutput, "-J", "-R", ...inputs],
+      60 * 60 * 1000,
+      32 * 1024 * 1024,
+      cwd,
+    );
+    await commitStagedOutput(stagedOutput, output, overwrite);
+  } finally {
+    await rm(stagingDirectory, { recursive: true, force: true });
+  }
 }
 
 async function createArchive(
@@ -118,39 +270,44 @@ async function createArchive(
     );
   await mkdir(path.dirname(output), { recursive: true });
   await ensureOutputAvailable(output, overwrite);
-  if (overwrite) await rm(output, { force: true });
-
-  if (spec.wrappedTar) {
-    const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "anytoany-tar-"));
-    const temporaryTar = path.join(temporaryDirectory, "archive.tar");
-    try {
+  const stagingDirectory = await createOutputStagingDirectory(path.dirname(output));
+  const stagedOutput = path.join(stagingDirectory, path.basename(output));
+  try {
+    if (spec.wrappedTar) {
+      const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "anytoany-tar-"));
+      const temporaryTar = path.join(temporaryDirectory, "archive.tar");
+      try {
+        await runLocal(
+          archiver,
+          ["a", "-ttar", temporaryTar, ...inputs],
+          60 * 60 * 1000,
+          32 * 1024 * 1024,
+          cwd,
+        );
+        const compressedType =
+          spec.wrappedTar === "gzip" ? "-tgzip" : spec.wrappedTar === "bzip2" ? "-tbzip2" : "-txz";
+        await runLocal(
+          archiver,
+          ["a", compressedType, stagedOutput, temporaryTar],
+          60 * 60 * 1000,
+          32 * 1024 * 1024,
+          cwd,
+        );
+      } finally {
+        await rm(temporaryDirectory, { recursive: true, force: true });
+      }
+    } else {
       await runLocal(
         archiver,
-        ["a", "-ttar", temporaryTar, ...inputs],
+        ["a", `-t${spec.type}`, stagedOutput, ...inputs],
         60 * 60 * 1000,
         32 * 1024 * 1024,
         cwd,
       );
-      const compressedType =
-        spec.wrappedTar === "gzip" ? "-tgzip" : spec.wrappedTar === "bzip2" ? "-tbzip2" : "-txz";
-      await runLocal(
-        archiver,
-        ["a", compressedType, output, temporaryTar],
-        60 * 60 * 1000,
-        32 * 1024 * 1024,
-        cwd,
-      );
-    } finally {
-      await rm(temporaryDirectory, { recursive: true, force: true });
     }
-  } else {
-    await runLocal(
-      archiver,
-      ["a", `-t${spec.type}`, output, ...inputs],
-      60 * 60 * 1000,
-      32 * 1024 * 1024,
-      cwd,
-    );
+    await commitStagedOutput(stagedOutput, output, overwrite);
+  } finally {
+    await rm(stagingDirectory, { recursive: true, force: true });
   }
 }
 
@@ -174,20 +331,24 @@ export async function runArchiveCommand(argv: string[]): Promise<void> {
       if (
         !Number.isSafeInteger(maxEntries) ||
         maxEntries < 1 ||
+        maxEntries > 1_000_000 ||
         !Number.isFinite(maxGb) ||
-        maxGb <= 0
+        maxGb <= 0 ||
+        maxGb > 100
       )
         throw new Error("Archive limits must be positive values.");
       const archiver = await requireExecutable(["7z.exe", "7zz.exe", "7z", "7zz"], "7-Zip", ["-h"]);
-      await verifyArchive(archiver, source, maxEntries, maxGb);
-      await mkdir(output, { recursive: true });
-      await runLocal(
+      const limits = await verifyArchive(archiver, source, maxEntries, maxGb);
+      const result = await extractArchiveSafely(
         archiver,
-        ["x", source, `-o${output}`, options.overwrite === true ? "-aoa" : "-aos"],
-        4 * 60 * 60 * 1000,
-        64 * 1024 * 1024,
+        source,
+        output,
+        options.overwrite === true,
+        limits,
       );
-      console.log(`Extracted locally to: ${output}`);
+      console.log(
+        `Extracted locally to: ${output} · ${result.written} written, ${result.skipped} skipped`,
+      );
     });
 
   command
@@ -268,8 +429,10 @@ export async function runArchiveCommand(argv: string[]): Promise<void> {
       if (
         !Number.isSafeInteger(maxEntries) ||
         maxEntries < 1 ||
+        maxEntries > 1_000_000 ||
         !Number.isFinite(maxGb) ||
-        maxGb <= 0
+        maxGb <= 0 ||
+        maxGb > 100
       )
         throw new Error("Archive limits must be positive values.");
       await verifyArchive(archiver, source, maxEntries, maxGb);

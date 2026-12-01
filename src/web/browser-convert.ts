@@ -1,4 +1,8 @@
 import type { BrowserImageFormatCapability } from "./browser-catalog.js";
+import {
+  registerBrowserConversionEngineCleanup,
+  runBrowserConversionTask,
+} from "./conversion-queue.js";
 
 export interface BrowserConvertOptions {
   quality: number;
@@ -31,6 +35,7 @@ interface PendingTask {
 
 let worker: Worker | null = null;
 let nextId = 1;
+let workerGeneration = 0;
 let imageFormatsPromise: Promise<BrowserImageFormatCapability[]> | null = null;
 const pending = new Map<number, PendingTask>();
 
@@ -95,8 +100,15 @@ function writeCachedImageFormats(formats: BrowserImageFormatCapability[]): void 
       }),
     );
   } catch {
-    // Private browsing, storage quotas, and disabled storage must not block conversion.
+    return;
   }
+}
+
+function terminateWorker(): void {
+  worker?.terminate();
+  worker = null;
+  imageFormatsPromise = null;
+  rejectPending(new Error("The browser conversion engine was released."));
 }
 
 function rejectPending(error: Error): void {
@@ -142,24 +154,34 @@ function getWorker(): Worker {
 }
 
 function requestWorker(payload: Record<string, unknown>): Promise<WorkerResponse> {
-  return new Promise((resolve, reject) => {
-    const id = nextId++;
-    try {
-      pending.set(id, { resolve, reject });
-      getWorker().postMessage({ ...payload, id });
-    } catch (error) {
-      pending.delete(id);
-      reject(error instanceof Error ? error : new Error(String(error)));
-    }
-  });
+  return runBrowserConversionTask(() => {
+    const generation = workerGeneration;
+    return new Promise((resolve, reject) => {
+      if (generation !== workerGeneration) {
+        reject(new Error("Conversion cancelled."));
+        return;
+      }
+      const id = nextId++;
+      try {
+        pending.set(id, { resolve, reject });
+        getWorker().postMessage({ ...payload, id });
+      } catch (error) {
+        pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }, "universal");
 }
 
 export function cancelBrowserConversions(): void {
+  workerGeneration += 1;
   worker?.terminate();
   worker = null;
   imageFormatsPromise = null;
   rejectPending(new Error("Conversion cancelled."));
 }
+
+registerBrowserConversionEngineCleanup("universal", terminateWorker);
 
 export async function convertInBrowser(
   file: File,

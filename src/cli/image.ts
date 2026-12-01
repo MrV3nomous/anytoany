@@ -1,7 +1,12 @@
-import { access, mkdir, readdir, stat } from "node:fs/promises";
+import { access, mkdir, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { Command, InvalidArgumentError } from "commander";
 import { UNIVERSAL_FORMAT_CATALOG } from "../core/universal-catalog.js";
+import {
+  commitStagedOutput,
+  createOutputStagingDirectory,
+  reserveBatchOutputPath,
+} from "./output.js";
 import { requireExecutable, runLocal } from "./process.js";
 
 const IMAGE_EXTENSIONS = new Set(
@@ -156,8 +161,8 @@ function supportedOutputExtension(
 
 function dimensionValue(value: string): number {
   const number = Number(value);
-  if (!Number.isInteger(number) || number < 1 || number > 100_000)
-    throw new InvalidArgumentError("Dimension must be a whole number from 1 to 100,000.");
+  if (!Number.isInteger(number) || number < 1 || number > 16_384)
+    throw new InvalidArgumentError("Dimension must be a whole number from 1 to 16,384.");
   return number;
 }
 
@@ -165,8 +170,17 @@ async function collectImages(
   inputs: string[],
   recursive: boolean,
   capabilities: MagickFormatCapabilities,
+  outputDirectory: string,
 ): Promise<string[]> {
   const found = new Set<string>();
+  const excludedDirectory = path.resolve(outputDirectory);
+  const isInsideOutput = (target: string): boolean => {
+    const relative = path.relative(excludedDirectory, path.resolve(target));
+    return (
+      relative === "" ||
+      (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+    );
+  };
   async function visit(input: string): Promise<void> {
     const info = await stat(input);
     if (info.isFile()) {
@@ -175,10 +189,11 @@ async function collectImages(
         found.add(path.resolve(input));
       return;
     }
-    if (!info.isDirectory()) return;
+    if (!info.isDirectory() || isInsideOutput(input)) return;
     const entries = await readdir(input, { withFileTypes: true });
     for (const entry of entries) {
       const candidate = path.join(input, entry.name);
+      if (isInsideOutput(candidate)) continue;
       if (entry.isFile()) {
         const extension = path.extname(entry.name).toLowerCase();
         if (IMAGE_EXTENSIONS.has(extension) && supportedInputExtension(extension, capabilities))
@@ -257,12 +272,17 @@ export async function runImageMagickCommand(argv: string[]): Promise<void> {
         throw new Error(
           `The installed ImageMagick build cannot write ${extension}. Run "magick -list format" to inspect its actual codecs.`,
         );
-      const files = await collectImages(inputs, options.recursive === true, capabilities);
+      const outputDir = path.resolve(String(options.output));
+      const files = await collectImages(
+        inputs,
+        options.recursive === true,
+        capabilities,
+        outputDir,
+      );
       if (!files.length) {
         console.log("No input images supported by the installed ImageMagick build were found.");
         return;
       }
-      const outputDir = path.resolve(String(options.output));
       await mkdir(outputDir, { recursive: true });
       let converted = 0,
         skipped = 0,
@@ -270,11 +290,13 @@ export async function runImageMagickCommand(argv: string[]): Promise<void> {
       console.log(`\nAnyToAny — ImageMagick image conversion · ${files.length} file(s)`);
       console.log(`Output: ${extension} · Metadata: ${options.metadata}`);
       console.log("Halder Digital Studio · Created by Soumik Halder\n");
+      const reservedOutputs = new Set<string>();
       for (let index = 0; index < files.length; index += 1) {
         const input = files[index];
-        const output = path.join(
+        const output = reserveBatchOutputPath(
           outputDir,
           `${path.basename(input, path.extname(input))}${extension}`,
+          reservedOutputs,
         );
         try {
           if (path.resolve(output) === path.resolve(input)) {
@@ -294,20 +316,51 @@ export async function runImageMagickCommand(argv: string[]): Promise<void> {
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           }
-          const args = [`${input}[0]`, "-auto-orient"];
-          if (options.width || options.height) {
-            const width = options.width ? String(options.width) : "100000";
-            const height = options.height ? String(options.height) : "100000";
-            args.push("-resize", `${width}x${height}>`);
+          const stagingDirectory = await createOutputStagingDirectory(outputDir);
+          const stagedOutput = path.join(stagingDirectory, path.basename(output));
+          try {
+            const info = await stat(input);
+            if (info.size > 512 * 1024 * 1024)
+              throw new Error("Image inputs are limited to 512 MB per file in the CLI.");
+            const args = [
+              "-limit",
+              "memory",
+              "512MiB",
+              "-limit",
+              "map",
+              "1GiB",
+              "-limit",
+              "disk",
+              "2GiB",
+              "-limit",
+              "thread",
+              "2",
+              "-limit",
+              "area",
+              "100MP",
+              `${input}[0]`,
+              "-auto-orient",
+            ];
+            if (options.width || options.height) {
+              const width = options.width ? String(options.width) : "16384";
+              const height = options.height ? String(options.height) : "16384";
+              args.push("-resize", `${width}x${height}>`);
+            }
+            args.push("-quality", String(options.quality));
+            if (options.metadata === "strip") args.push("-strip");
+            args.push(stagedOutput);
+            await runLocal(magick, args, 30 * 60 * 1000, 32 * 1024 * 1024);
+            const outputInfo = await stat(stagedOutput);
+            if (outputInfo.size > 512 * 1024 * 1024)
+              throw new Error("Image outputs are limited to 512 MB per file in the CLI.");
+            await commitStagedOutput(stagedOutput, output, options.overwrite === true);
+            converted += 1;
+            console.log(
+              `[${index + 1}/${files.length}] OK ${path.basename(input)} → ${path.basename(output)}`,
+            );
+          } finally {
+            await rm(stagingDirectory, { recursive: true, force: true });
           }
-          args.push("-quality", String(options.quality));
-          if (options.metadata === "strip") args.push("-strip");
-          args.push(output);
-          await runLocal(magick, args, 30 * 60 * 1000, 32 * 1024 * 1024);
-          converted += 1;
-          console.log(
-            `[${index + 1}/${files.length}] OK ${path.basename(input)} → ${path.basename(output)}`,
-          );
         } catch (error) {
           failed += 1;
           console.error(

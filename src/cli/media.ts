@@ -1,6 +1,11 @@
-import { access, mkdir, readdir, stat } from "node:fs/promises";
+import { access, mkdir, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { Command, InvalidArgumentError } from "commander";
+import {
+  commitStagedOutput,
+  createOutputStagingDirectory,
+  reserveBatchOutputPath,
+} from "./output.js";
 import { requireExecutable, runLocal } from "./process.js";
 
 const VIDEO_INPUTS = new Set([
@@ -124,7 +129,7 @@ const VIDEO_OUTPUTS: Record<string, string[]> = {
   "3gp": ["-c:v", "mpeg4", "-q:v", "5", "-c:a", "aac", "-b:a", "128k", "-f", "3gp"],
   wmv: ["-c:v", "wmv2", "-b:v", "2M", "-c:a", "wmav2", "-b:a", "192k"],
   ogv: ["-c:v", "libtheora", "-q:v", "7", "-c:a", "libvorbis", "-q:a", "5"],
-  gif: ["-vf", "fps=12,scale=640:-1:flags=lanczos", "-loop", "0"],
+  gif: ["-loop", "0"],
 };
 const AUDIO_OUTPUTS: Record<string, string[]> = {
   mp3: ["-vn", "-c:a", "libmp3lame", "-b:a", "192k"],
@@ -251,36 +256,90 @@ async function runFrameExtraction(argv: string[]): Promise<void> {
     .option("--height <pixels>", "Optional maximum height", (value) =>
       boundedInt(value, 1, 16384, "Height"),
     )
+    .option("--overwrite", "Replace existing frame files", false)
     .action(async (input: string, options: Record<string, unknown>) => {
       const format = String(options.format).toLowerCase();
       if (format !== "jpg" && format !== "png") throw new Error("Frame output must be jpg or png.");
+      const inputPath = path.resolve(input);
+      const inputInfo = await stat(inputPath);
+      if (!inputInfo.isFile()) throw new Error("The video input must be a regular file.");
       const ffmpeg = await requireExecutable(["ffmpeg.exe", "ffmpeg"], "FFmpeg", ["-version"]);
       const outputDir = path.resolve(String(options.output));
-      await mkdir(outputDir, { recursive: true });
-      const prefix = path.join(
-        outputDir,
-        `${path.basename(input, path.extname(input))}-%05d.${format}`,
-      );
-      const args = [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-i",
-        path.resolve(input),
-        "-vf",
-      ];
-      let filter = `fps=${String(options.fps)}`;
-      if (options.width || options.height) {
-        const width = options.width ? String(options.width) : "-2";
-        const height = options.height ? String(options.height) : "-2";
-        filter += `,scale=${width}:${height}:force_original_aspect_ratio=decrease`;
+      const stagingDirectory = await createOutputStagingDirectory(outputDir);
+      const stem = path.basename(inputPath, path.extname(inputPath));
+      const stagedPrefix = path.join(stagingDirectory, `${stem}-%05d.${format}`);
+      try {
+        const args = [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-nostdin",
+          "-threads",
+          "2",
+          "-i",
+          inputPath,
+          "-map",
+          "0:v:0",
+          "-an",
+          "-vf",
+        ];
+        let filter = `fps=${String(options.fps)}`;
+        if (options.width || options.height) {
+          const width = options.width ? String(options.width) : "-2";
+          const height = options.height ? String(options.height) : "-2";
+          filter += `,scale=${width}:${height}:force_original_aspect_ratio=decrease`;
+        }
+        args.push(
+          filter,
+          "-frames:v",
+          String(options.maxFrames),
+          "-fs",
+          String(1024 * 1024 * 1024),
+        );
+        if (format === "jpg") args.push("-q:v", "2");
+        args.push(stagedPrefix);
+        await runLocal(ffmpeg, args, 60 * 60 * 1000, 64 * 1024 * 1024);
+        const generated = (await readdir(stagingDirectory))
+          .filter((name) =>
+            new RegExp(
+              `^${stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d{5}\\.${format}$`,
+              "i",
+            ).test(name),
+          )
+          .sort(
+            (a, b) =>
+              Number(a.match(/-(\d{5})\./)?.[1] ?? 0) - Number(b.match(/-(\d{5})\./)?.[1] ?? 0),
+          );
+        if (!generated.length) throw new Error("FFmpeg did not produce any video frames.");
+        if (generated.length > Number(options.maxFrames))
+          throw new Error("FFmpeg produced more frames than the requested limit.");
+        let totalBytes = 0;
+        const destinations: Array<{ staged: string; destination: string }> = [];
+        for (const name of generated) {
+          const staged = path.join(stagingDirectory, name);
+          const info = await stat(staged);
+          totalBytes += info.size;
+          if (totalBytes >= 1024 * 1024 * 1024)
+            throw new Error("Extracted frames reached the 1 GB output safety limit.");
+          const destination = path.join(outputDir, name);
+          if (!options.overwrite) {
+            try {
+              await access(destination);
+              throw new Error(
+                `Frame already exists: ${destination}. Use --overwrite to replace it.`,
+              );
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            }
+          }
+          destinations.push({ staged, destination });
+        }
+        for (const item of destinations)
+          await commitStagedOutput(item.staged, item.destination, options.overwrite === true);
+        console.log(`Extracted ${generated.length} video frame(s) to: ${outputDir}`);
+      } finally {
+        await rm(stagingDirectory, { recursive: true, force: true });
       }
-      args.push(filter, "-frames:v", String(options.maxFrames));
-      if (format === "jpg") args.push("-q:v", "2");
-      args.push(prefix);
-      await runLocal(ffmpeg, args, 60 * 60 * 1000, 64 * 1024 * 1024);
-      console.log(`Extracted video frames to: ${outputDir}`);
     });
   await command.parseAsync(argv, { from: "user" });
 }
@@ -353,10 +412,15 @@ export async function runMediaCommand(argv: string[]): Promise<void> {
         `\nAnyToAny media conversion · ${files.length} file(s) · ${format.toUpperCase()}`,
       );
       console.log("Halder Digital Studio · Created by Soumik Halder");
+      const reservedOutputs = new Set<string>();
       for (let index = 0; index < files.length; index += 1) {
         const input = files[index];
         const outputFamily = videoArgs ? "video" : "audio";
-        const outputPath = path.join(outputDir, `${path.parse(input).name}.${format}`);
+        const outputPath = reserveBatchOutputPath(
+          outputDir,
+          `${path.parse(input).name}.${format}`,
+          reservedOutputs,
+        );
         try {
           if (path.resolve(outputPath) === path.resolve(input))
             throw new Error(
@@ -390,54 +454,78 @@ export async function runMediaCommand(argv: string[]): Promise<void> {
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           }
-          const args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-i", input];
-          if (outputFamily === "video") args.push("-map", "0:v:0", "-map", "0:a?");
-          else args.push("-map", "0:a:0");
-          const codecArgs = [...(videoArgs ?? audioArgs ?? [])];
-          if (outputFamily === "video" && (options.width || options.height)) {
-            const width = options.width ? String(options.width) : "-2";
-            const height = options.height ? String(options.height) : "-2";
-            const scale =
-              options.width && options.height
-                ? `scale=${width}:${height}:force_original_aspect_ratio=decrease`
-                : `scale=${width}:${height}`;
-            args.push("-vf", scale);
-          }
-          if (outputFamily === "video" && videoArgs) {
-            const quality = Number(options.quality);
-            const crf = Math.min(51, Math.round(18 + (100 - quality) * 0.4));
-            const crfIndex = codecArgs.indexOf("-crf");
-            const quantizerIndex = codecArgs.indexOf("-q:v");
-            const bitrateIndex = codecArgs.indexOf("-b:v");
-            if (crfIndex >= 0) {
-              codecArgs[crfIndex + 1] = String(crf);
-            } else if (quantizerIndex >= 0) {
-              const quantizer =
-                format === "ogv"
-                  ? Math.max(0, Math.min(10, Math.round(10 - ((quality - 1) / 99) * 10)))
-                  : Math.max(1, Math.min(31, Math.round(31 - ((quality - 1) / 99) * 30)));
-              codecArgs[quantizerIndex + 1] = String(quantizer);
-            } else if (bitrateIndex >= 0) {
-              const bitrateMbps = 0.25 + (quality / 100) * 9.75;
-              codecArgs[bitrateIndex + 1] = `${bitrateMbps.toFixed(2)}M`;
+          const stagingDirectory = await createOutputStagingDirectory(outputDir);
+          const stagedOutput = path.join(stagingDirectory, path.basename(outputPath));
+          try {
+            const args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-i", input];
+            if (outputFamily === "video") {
+              args.push("-map", "0:v:0");
+              if (format === "gif") args.push("-an");
+              else args.push("-map", "0:a?");
+            } else {
+              args.push("-map", "0:a:0");
             }
+            args.push("-threads", "2", "-fs", String(4 * 1024 * 1024 * 1024));
+            const codecArgs = [...(videoArgs ?? audioArgs ?? [])];
+            if (outputFamily === "video" && format === "gif") {
+              const width = options.width ? String(options.width) : options.height ? "-2" : "640";
+              const height = options.height ? String(options.height) : "-2";
+              const scale =
+                options.width && options.height
+                  ? `scale=${width}:${height}:force_original_aspect_ratio=decrease`
+                  : `scale=${width}:${height}`;
+              args.push("-vf", `fps=12,${scale}:flags=lanczos`);
+            } else if (outputFamily === "video" && (options.width || options.height)) {
+              const width = options.width ? String(options.width) : "-2";
+              const height = options.height ? String(options.height) : "-2";
+              const scale =
+                options.width && options.height
+                  ? `scale=${width}:${height}:force_original_aspect_ratio=decrease`
+                  : `scale=${width}:${height}`;
+              args.push("-vf", scale);
+            }
+            if (outputFamily === "video" && videoArgs) {
+              const quality = Number(options.quality);
+              const crf = Math.min(51, Math.round(18 + (100 - quality) * 0.4));
+              const crfIndex = codecArgs.indexOf("-crf");
+              const quantizerIndex = codecArgs.indexOf("-q:v");
+              const bitrateIndex = codecArgs.indexOf("-b:v");
+              if (crfIndex >= 0) {
+                codecArgs[crfIndex + 1] = String(crf);
+              } else if (quantizerIndex >= 0) {
+                const quantizer =
+                  format === "ogv"
+                    ? Math.max(0, Math.min(10, Math.round(10 - ((quality - 1) / 99) * 10)))
+                    : Math.max(1, Math.min(31, Math.round(31 - ((quality - 1) / 99) * 30)));
+                codecArgs[quantizerIndex + 1] = String(quantizer);
+              } else if (bitrateIndex >= 0) {
+                const bitrateMbps = 0.25 + (quality / 100) * 9.75;
+                codecArgs[bitrateIndex + 1] = `${bitrateMbps.toFixed(2)}M`;
+              }
+            }
+            if (outputFamily === "audio" && audioArgs) {
+              const bitrateIndex = codecArgs.indexOf("-b:a");
+              if (bitrateIndex >= 0) codecArgs[bitrateIndex + 1] = String(options.audioBitrate);
+            }
+            args.push(
+              ...codecArgs,
+              ...(options.metadata === "preserve"
+                ? ["-map_metadata", "0"]
+                : ["-map_metadata", "-1"]),
+            );
+            args.push("-y", stagedOutput);
+            await runLocal(ffmpeg, args, 4 * 60 * 60 * 1000, 64 * 1024 * 1024);
+            const outputInfo = await stat(stagedOutput);
+            if (outputInfo.size >= 4 * 1024 * 1024 * 1024)
+              throw new Error("Media outputs reached the 4 GiB output safety limit.");
+            await commitStagedOutput(stagedOutput, outputPath, options.overwrite === true);
+            converted += 1;
+            console.log(
+              `[${index + 1}/${files.length}] OK ${path.basename(input)} → ${path.basename(outputPath)}`,
+            );
+          } finally {
+            await rm(stagingDirectory, { recursive: true, force: true });
           }
-          if (outputFamily === "audio" && audioArgs) {
-            const bitrateIndex = codecArgs.indexOf("-b:a");
-            if (bitrateIndex >= 0) codecArgs[bitrateIndex + 1] = String(options.audioBitrate);
-          }
-          args.push(
-            ...codecArgs,
-            ...(options.metadata === "preserve" ? ["-map_metadata", "0"] : ["-map_metadata", "-1"]),
-          );
-          if (options.overwrite) args.push("-y");
-          else args.push("-n");
-          args.push(outputPath);
-          await runLocal(ffmpeg, args, 4 * 60 * 60 * 1000, 64 * 1024 * 1024);
-          converted += 1;
-          console.log(
-            `[${index + 1}/${files.length}] OK ${path.basename(input)} → ${path.basename(outputPath)}`,
-          );
         } catch (error) {
           failed += 1;
           console.error(

@@ -12,5 +12,4 @@ AnyToAny is designed for local-first processing. It does not include a conversio
 
 A strict guarantee that no bytes ever touch disk during local conversion is not possible for every third-party desktop codec; this release guarantees no AnyToAny cloud storage and no deliberate persistent application storage of browser input files. Speech-to-text transcription is not included; audio conversion and waveform visualisation do not send audio to a remote transcription service.
 
-
 Image codec WebAssembly and PDF worker code may be cached as application assets. The service worker does not cache selected source files, thumbnails, blobs, or converted output files. Browser conversions remain in the active page/worker session until the user downloads or clears them.

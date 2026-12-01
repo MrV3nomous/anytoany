@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.4 — Native desktop PDF-to-Word conversion
+
+- Added Windows desktop PDF → DOCX and legacy DOC outputs through the LibreOffice Writer PDF Import filter.
+- Added a separate scanned PDF → OCR DOCX route using the existing English PDF.js/Tesseract browser worker and native LibreOffice document writer, with explicit size/page limits and layout-loss messaging.
+- Added runtime capability detection so the Word targets appear only when the local or bundled LibreOffice engine is available.
+- Added a pinned, SHA-256-verified LibreOffice 26.8.3 Windows x64 preparation step and included its runtime in Windows desktop packages.
+- Added a disk-backed native conversion path with source validation, isolated LibreOffice profiles, output staging, cancellation and output-folder integration.
+- Extended the CLI document conversion command to accept PDF sources for DOCX and DOC targets.
+- Documented layout-reconstruction limits and distinguished selectable-text PDF import from OCR-based flowing-text DOCX output.
+
 ## 0.9.4 — EPUB text exports and grouped Office consistency
 
 - Added browser EPUB reading-order extraction to TXT, Markdown, HTML and text-based PDF for non-DRM EPUB packages with readable XHTML spine items.
@@ -43,7 +53,6 @@
 - Added CLI SheetJS conversions among XLSX/XLS/ODS/CSV/TSV/JSON/HTML/TXT, audio waveform export and subtitle conversions/extraction. Legacy XLS output uses the BIFF8 writer.
 - Added a source-to-target conversion matrix documenting exact browser and CLI capabilities, file limits and known exclusions. Corrected FFmpeg WebAssembly asset imports for Vite ESM builds and documented the FFmpeg core licence separately from its JavaScript wrapper.
 - Kept source files local. OCR model data and application codec bundles may be downloaded as application/model assets; selected files are not sent to AnyToAny.
-
 
 ## 0.8.0 — Browser/PWA grouped format workspace
 
@@ -92,7 +101,6 @@
 - Added a local-only mixed-file queue, per-file errors, output size guardrails, duplicate-safe result ZIPs and responsive layout.
 - Formats requiring external codecs or specialist desktop applications remain clearly identified as desktop-engine routes instead of being offered as false browser capabilities.
 
-
 ## 0.6.0 — Expanded browser image codec and grouped conversion workspace
 
 - Added `@imagemagick/magick-wasm` as a lazy-loaded browser WebAssembly image engine; output selectors are built from the codecs' runtime read/write capabilities instead of a fixed PNG/JPEG/WebP list.
@@ -104,7 +112,6 @@
 - Added preserve/strip metadata setting for the ImageMagick worker path, plus explicit first-frame/page messaging for animated and multi-page images.
 - Kept the WASM and worker code lazy-loaded and excluded large codec assets from service-worker precaching; runtime cache is for app code only, never user files.
 - Added tests for runtime image target capability detection, per-format input grouping, PDF page format targets and grouped output selectors.
-
 
 ## 0.7.0 — Browser/PWA grouped format conversion
 

@@ -4440,7 +4440,7 @@
   max-height: 92px;
 }
 
-.file-preview-placeholder {
+:where(.file-preview-placeholder) {
   min-height: 82px;
 }
 
@@ -4490,7 +4490,7 @@
 }
 
 .converted-preview-card .file-preview-media,
-.converted-preview-card .file-preview-placeholder {
+.converted-preview-card :where(.file-preview-placeholder) {
   width: 44px;
   height: 40px;
   min-height: 40px;
@@ -4734,7 +4734,7 @@
 }
 
 :where(.app-shell) .original-panel-body .file-preview-media,
-:where(.app-shell) .original-panel-body .file-preview-placeholder {
+:where(.app-shell) .original-panel-body :where(.file-preview-placeholder) {
   width: 100%;
   max-height: 64px;
   min-height: 64px;
@@ -4844,7 +4844,7 @@
 }
 
 :where(.app-shell) .converted-preview-card .file-preview-media,
-:where(.app-shell) .converted-preview-card .file-preview-placeholder {
+:where(.app-shell) .converted-preview-card :where(.file-preview-placeholder) {
   width: 58px;
   height: 48px;
   min-height: 48px;
@@ -5120,7 +5120,7 @@
   }
 
   :where(.app-shell) .original-panel-body .file-preview-media,
-  :where(.app-shell) .original-panel-body .file-preview-placeholder {
+  :where(.app-shell) .original-panel-body :where(.file-preview-placeholder) {
     max-height: 56px;
     min-height: 56px;
   }
@@ -5138,7 +5138,7 @@
   }
 
   :where(.app-shell) .converted-preview-card .file-preview-media,
-  :where(.app-shell) .converted-preview-card .file-preview-placeholder {
+  :where(.app-shell) .converted-preview-card :where(.file-preview-placeholder) {
     width: 50px;
     height: 44px;
     min-height: 44px;
@@ -5216,7 +5216,7 @@
   }
 
   :where(.app-shell) .converted-preview-card .file-preview-media,
-  :where(.app-shell) .converted-preview-card .file-preview-placeholder {
+  :where(.app-shell) .converted-preview-card :where(.file-preview-placeholder) {
     width: 42px;
     height: 40px;
     min-height: 40px;
@@ -5766,7 +5766,7 @@
 }
 
 .app-shell .original-panel-body .file-preview-media,
-.app-shell .original-panel-body .file-preview-placeholder {
+.app-shell .original-panel-body :where(.file-preview-placeholder) {
   width: 100%;
   min-height: 72px;
   max-height: 80px;
@@ -5851,7 +5851,7 @@
 }
 
 .app-shell .converted-preview-card .file-preview-media,
-.app-shell .converted-preview-card .file-preview-placeholder {
+.app-shell .converted-preview-card :where(.file-preview-placeholder) {
   width: 45px;
   height: 40px;
   min-height: 40px;
@@ -6094,7 +6094,7 @@
   }
 
   .app-shell .original-panel-body .file-preview-media,
-  .app-shell .original-panel-body .file-preview-placeholder {
+  .app-shell .original-panel-body :where(.file-preview-placeholder) {
     min-height: 55px;
     max-height: 59px;
   }
@@ -6120,7 +6120,7 @@
   }
 
   .app-shell .converted-preview-card .file-preview-media,
-  .app-shell .converted-preview-card .file-preview-placeholder {
+  .app-shell .converted-preview-card :where(.file-preview-placeholder) {
     width: 36px;
     height: 34px;
     min-height: 34px;
@@ -6200,7 +6200,7 @@
   }
 
   .app-shell .converted-preview-card .file-preview-media,
-  .app-shell .converted-preview-card .file-preview-placeholder {
+  .app-shell .converted-preview-card :where(.file-preview-placeholder) {
     width: 32px;
     height: 31px;
     min-height: 31px;
@@ -6866,7 +6866,6 @@
   color: #98a2b1;
 }
 
-/* Mobile workspace: use the full viewport width and keep actions in document flow. */
 @media (max-width: 760px) {
   .app-shell {
     width: 100%;
@@ -7197,7 +7196,7 @@
   }
 
   .app-shell .original-panel-body .file-preview-media,
-  .app-shell .original-panel-body .file-preview-placeholder {
+  .app-shell .original-panel-body :where(.file-preview-placeholder) {
     min-height: 65px;
     max-height: 86px;
   }
@@ -7296,7 +7295,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* The former glassy sticky action dock consumed too much of the phone viewport. */
   .app-shell .workspace-actions {
     position: static;
     inset: auto;
@@ -7388,7 +7386,7 @@
   }
 
   .app-shell .converted-preview-card .file-preview-media,
-  .app-shell .converted-preview-card .file-preview-placeholder {
+  .app-shell .converted-preview-card :where(.file-preview-placeholder) {
     width: 34px;
     height: 32px;
     min-height: 32px;
@@ -7420,7 +7418,6 @@
   }
 }
 
-/* AnyToAny mobile layout and viewport corrections */
 @media (max-width: 900px) {
   .app-shell {
     width: 100%;
@@ -7606,7 +7603,7 @@
   }
 
   .app-shell .original-panel-body .file-preview-media,
-  .app-shell .original-panel-body .file-preview-placeholder {
+  .app-shell .original-panel-body :where(.file-preview-placeholder) {
     min-height: 65px;
     max-height: 86px;
   }
@@ -7790,7 +7787,7 @@
   }
 
   .app-shell .converted-preview-card .file-preview-media,
-  .app-shell .converted-preview-card .file-preview-placeholder {
+  .app-shell .converted-preview-card :where(.file-preview-placeholder) {
     width: 34px;
     height: 32px;
     min-height: 32px;
@@ -7823,7 +7820,6 @@
   }
 }
 
-/* Conversion actions remain in normal document flow at the bottom of the workspace. */
 .app-shell.has-queued-files {
   padding-bottom: 48px;
 }
@@ -7926,4 +7922,188 @@
     padding-inline: 6px;
     font-size: 9px;
   }
+}
+
+.group-files-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 2px 4px;
+  color: var(--muted, #8a8d98);
+  font-size: 0.82rem;
+}
+
+.group-files-pagination-actions,
+.groups-pagination-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.groups-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 2px;
+  color: var(--muted, #8a8d98);
+  font-size: 0.82rem;
+}
+
+@media (max-width: 640px) {
+  .group-files-pagination {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .group-files-pagination-actions,
+  .groups-pagination-actions {
+    justify-content: space-between;
+  }
+
+  .groups-pagination {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}
+
+:where(.file-preview-frame) {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  place-items: center;
+}
+
+:where(.file-preview-video-frame) {
+  position: relative;
+  overflow: hidden;
+  border-radius: 10px;
+  background: #eef1f4;
+}
+
+:where(.file-preview-video-frame > .file-preview-media) {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+}
+
+:where(.file-preview-video-badge) {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 4px 7px;
+  border: 1px solid rgb(255 255 255 / 32%);
+  border-radius: 6px;
+  background: rgb(18 24 32 / 78%);
+  color: white;
+  font-size: 8px;
+  font-weight: 850;
+  letter-spacing: 0.1em;
+}
+
+:where(.file-preview-video-pending) {
+  width: 100%;
+  min-height: 118px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 7px;
+}
+
+:where(.file-preview-frame .file-preview-media) {
+  max-height: 180px;
+}
+
+:where(.file-preview-frame video.file-preview-media) {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+}
+
+:where(.file-preview-placeholder) {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--family-accent, #64748b) 20%, white);
+  border-radius: 12px;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--family-accent, #64748b) 13%, white),
+    color-mix(in srgb, var(--family-accent, #64748b) 4%, white)
+  );
+}
+
+:where(.file-preview-placeholder .file-preview-symbol) {
+  min-width: 58px;
+  min-height: 58px;
+  display: grid;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--family-accent, #64748b) 24%, white);
+  border-radius: 16px;
+  background: rgb(255 255 255 / 78%);
+  color: var(--family-accent, #64748b);
+  font-size: 24px;
+  font-weight: 850;
+  letter-spacing: -0.06em;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--family-accent, #64748b) 12%, transparent);
+}
+
+:where(.file-preview-placeholder > strong) {
+  color: #46515d;
+  font-size: 10px;
+  font-weight: 850;
+  letter-spacing: 0.12em;
+}
+
+:where(.file-preview-placeholder small) {
+  color: #7e8994;
+  font-size: 9px;
+}
+
+:where(.file-preview-audio-frame) {
+  gap: 12px;
+  padding: 14px 8px;
+}
+
+:where(.audio-preview-art) {
+  width: 100%;
+  min-height: 78px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  border: 1px solid color-mix(in srgb, var(--family-accent, #9062d3) 20%, white);
+  border-radius: 12px;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--family-accent, #9062d3) 15%, white),
+    #fff
+  );
+}
+
+:where(.audio-preview-art > span) {
+  color: var(--family-accent, #9062d3);
+  font-size: 36px;
+  font-weight: 800;
+}
+
+:where(.audio-waveform) {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+:where(.audio-waveform i) {
+  width: 3px;
+  min-height: 5px;
+  border-radius: 4px;
+  background: var(--family-accent, #9062d3);
+  opacity: 0.68;
+}
+
+:where(.file-preview-audio-frame .file-preview-audio) {
+  width: 100%;
+  max-width: 100%;
 }

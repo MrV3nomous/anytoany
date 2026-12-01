@@ -3,6 +3,8 @@
   "files": {
     "ignoreUnknown": true,
     "includes": [
+      "**",
+      "!!**/build",
       "**/*.{js,jsx,ts,tsx,json,jsonc,css,html,svg}",
       "!**/package-lock.json",
       "!**/node_modules",

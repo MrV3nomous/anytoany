@@ -12,23 +12,26 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { Command } from "commander";
-import { strFromU8, unzipSync } from "fflate";
+import { strFromU8 } from "fflate";
 import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
+import { getPresentationSlideOrder } from "../core/presentation.js";
 import { type ConversionOptions, INPUT_EXTENSIONS } from "../core/types.js";
 import {
   detectFormatByExtension,
   type FileFamily,
   isRouteCompatible,
 } from "../core/universal-catalog.js";
+import { unzipWithinLimits, validateZipArchive } from "../core/zip-safety.js";
 import { runArchiveCommand } from "./archive.js";
 import { convertTabularFile, isTabularInput } from "./data.js";
 import { runDocumentCommand } from "./document.js";
 import { runEbookCommand } from "./ebook.js";
 import { runImageMagickCommand } from "./image.js";
 import { runMediaCommand } from "./media.js";
+import { commitStagedOutput, createOutputStagingDirectory } from "./output.js";
 import { runPdfCommand } from "./pdf.js";
 import { requireExecutable, runLocal } from "./process.js";
-import { runTextCommand } from "./text.js";
+import { decodeXmlText, runTextCommand } from "./text.js";
 
 const IMAGE_OUTPUTS = new Set([
   "jpg",
@@ -134,6 +137,17 @@ const EBOOK_OUTPUTS = new Set([
   "htmlz",
 ]);
 const SUBTITLE_OUTPUTS = new Set(["srt", "vtt", "ass", "ssa"]);
+const MAX_OFFICE_INPUT_BYTES = 100 * 1024 * 1024;
+const MAX_OFFICE_EXPANDED_BYTES = 256 * 1024 * 1024;
+const MAX_EXTRACTED_DOCUMENT_BYTES = 32 * 1024 * 1024;
+const MAX_PDF_INPUT_BYTES = 250 * 1024 * 1024;
+const OFFICE_ZIP_LIMITS = {
+  maxEntries: 5_000,
+  maxCompressedBytes: MAX_OFFICE_INPUT_BYTES,
+  maxExpandedBytes: MAX_OFFICE_EXPANDED_BYTES,
+  maxEntryBytes: 64 * 1024 * 1024,
+  maxCompressionRatio: 200,
+};
 const PLAIN_TEXT_INPUTS = new Set([
   "txt",
   "md",
@@ -188,6 +202,8 @@ async function writeTextPdf(text: string, output: string): Promise<void> {
   const margin = 46;
   const fontSize = 9;
   const maxLineCharacters = 108;
+  if (Buffer.byteLength(text) > 4 * 1024 * 1024)
+    throw new Error("Text-to-PDF conversion is limited to 4 MB of UTF-8 text.");
   const lines = text.split(/\r?\n/).flatMap((line) => {
     if (line.length <= maxLineCharacters) return [line];
     const wrapped: string[] = [];
@@ -202,6 +218,8 @@ async function writeTextPdf(text: string, output: string): Promise<void> {
     if (current) wrapped.push(current);
     return wrapped;
   });
+  if (lines.length > 52_000)
+    throw new Error("Generated PDF would exceed the 1,000-page safety limit.");
   let page = document.addPage([pageWidth, pageHeight]);
   let y = pageHeight - margin;
   for (const line of lines) {
@@ -308,8 +326,12 @@ async function convertDocxWithMammoth(
   output: string,
   format: "html" | "md" | "pdf",
 ): Promise<void> {
+  const info = await stat(input);
+  if (!info.isFile() || info.size > MAX_OFFICE_INPUT_BYTES)
+    throw new Error("DOCX conversion is limited to regular files no larger than 100 MB.");
   const mammoth = await import("mammoth");
   const buffer = await readFile(input);
+  validateZipArchive(new Uint8Array(buffer), OFFICE_ZIP_LIMITS);
   if (format === "html" || format === "md") {
     const converted = await mammoth.convertToHtml({ buffer });
     const title = path.basename(input);
@@ -317,6 +339,8 @@ async function convertDocxWithMammoth(
       format === "md"
         ? htmlToMarkdown(converted.value)
         : `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body>${converted.value}</body></html>`;
+    if (Buffer.byteLength(outputText) > MAX_EXTRACTED_DOCUMENT_BYTES)
+      throw new Error("DOCX text export exceeds the 32 MB output safety limit.");
     await mkdir(path.dirname(output), { recursive: true });
     await writeFile(output, outputText, "utf8");
     return;
@@ -326,33 +350,43 @@ async function convertDocxWithMammoth(
 }
 
 async function extractPresentationText(input: string): Promise<string> {
-  const files = unzipSync(new Uint8Array(await readFile(input)));
-  const slides = Object.keys(files)
-    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
-    .sort(
-      (a, b) => Number(a.match(/slide(\d+)/i)?.[1] ?? 0) - Number(b.match(/slide(\d+)/i)?.[1] ?? 0),
-    );
+  const info = await stat(input);
+  if (!info.isFile() || info.size > MAX_OFFICE_INPUT_BYTES)
+    throw new Error("PowerPoint text export is limited to regular files no larger than 100 MB.");
+  const files = unzipWithinLimits(new Uint8Array(await readFile(input)), OFFICE_ZIP_LIMITS);
+  const slides = getPresentationSlideOrder(
+    files["ppt/presentation.xml"] ? strFromU8(files["ppt/presentation.xml"]) : "",
+    files["ppt/_rels/presentation.xml.rels"]
+      ? strFromU8(files["ppt/_rels/presentation.xml.rels"])
+      : "",
+    Object.keys(files),
+  );
   if (!slides.length) throw new Error("No readable PowerPoint slide XML was found.");
-  return slides
+  if (slides.length > 1_000) throw new Error("PowerPoint text export is limited to 1,000 slides.");
+  const output = slides
     .map((name, index) => {
       const xml = strFromU8(files[name]);
-      const text = [...xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)]
-        .map((match) =>
-          match[1]
-            .replace(/&amp;/g, "&")
-            .replace(/&lt;/g, "<")
-            .replace(/&gt;/g, ">")
-            .replace(/&quot;/g, '"')
-            .replace(/&apos;/g, "'"),
+      const paragraphs = [...xml.matchAll(/<a:p\b[^>]*>([\s\S]*?)<\/a:p>/g)]
+        .map((paragraph) =>
+          [...paragraph[1].matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)]
+            .map((match) => decodeXmlText(match[1]))
+            .join(""),
         )
-        .join("");
+        .filter(Boolean);
+      const text = paragraphs.join("\n");
       return `## Slide ${index + 1}\n\n${text || "[No text found on this slide]"}`;
     })
     .join("\n\n");
+  if (Buffer.byteLength(output) > MAX_EXTRACTED_DOCUMENT_BYTES)
+    throw new Error("PowerPoint text export exceeds the 32 MB output safety limit.");
+  return output;
 }
 
 async function extractOdtContent(input: string): Promise<{ markdown: string; plain: string }> {
-  const files = unzipSync(new Uint8Array(await readFile(input)));
+  const info = await stat(input);
+  if (!info.isFile() || info.size > MAX_OFFICE_INPUT_BYTES)
+    throw new Error("OpenDocument conversion is limited to regular files no larger than 100 MB.");
+  const files = unzipWithinLimits(new Uint8Array(await readFile(input)), OFFICE_ZIP_LIMITS);
   const content = files["content.xml"];
   if (!content) throw new Error("The OpenDocument package does not contain content.xml.");
   const xml = strFromU8(content);
@@ -377,14 +411,15 @@ async function extractOdtContent(input: string): Promise<{ markdown: string; pla
       return { element, level: Math.max(1, Math.min(6, level)), value };
     })
     .filter((entry) => entry.value);
-  return {
-    markdown: paragraphs
-      .map((entry) =>
-        entry.element === "h" ? `${"#".repeat(entry.level)} ${entry.value}` : entry.value,
-      )
-      .join("\n\n"),
-    plain: paragraphs.map((entry) => entry.value).join("\n\n"),
-  };
+  const markdown = paragraphs
+    .map((entry) =>
+      entry.element === "h" ? `${"#".repeat(entry.level)} ${entry.value}` : entry.value,
+    )
+    .join("\n\n");
+  const plain = paragraphs.map((entry) => entry.value).join("\n\n");
+  if (Buffer.byteLength(markdown) > MAX_EXTRACTED_DOCUMENT_BYTES)
+    throw new Error("OpenDocument text export exceeds the 32 MB output safety limit.");
+  return { markdown, plain };
 }
 
 async function convertPdfToTextDocument(
@@ -392,6 +427,16 @@ async function convertPdfToTextDocument(
   output: string,
   format: "md" | "html",
 ): Promise<void> {
+  const info = await stat(input);
+  if (!info.isFile() || info.size > MAX_PDF_INPUT_BYTES)
+    throw new Error("PDF text conversion is limited to regular files no larger than 250 MB.");
+  const pdfinfo = await requireExecutable(["pdfinfo.exe", "pdfinfo"], "Poppler pdfinfo", ["-v"]);
+  const details = await runLocal(pdfinfo, [path.resolve(input)], 60_000, 4 * 1024 * 1024);
+  const pageCount = Number(details.stdout.match(/^Pages:\s+(\d+)/im)?.[1]);
+  if (!Number.isSafeInteger(pageCount) || pageCount < 1 || pageCount > 1_000)
+    throw new Error(
+      "PDF text conversion requires a readable PDF containing no more than 1,000 pages.",
+    );
   const pdftotext = await requireExecutable(["pdftotext.exe", "pdftotext"], "Poppler pdftotext", [
     "-v",
   ]);
@@ -404,8 +449,13 @@ async function convertPdfToTextDocument(
       5 * 60 * 1000,
       32 * 1024 * 1024,
     );
+    const textInfo = await stat(textPath);
+    if (textInfo.size > MAX_EXTRACTED_DOCUMENT_BYTES)
+      throw new Error("PDF text export exceeds the 32 MB output safety limit.");
     const text = await readFile(textPath, "utf8");
     const outputText = format === "md" ? text : markdownToHtml(text, path.basename(input));
+    if (Buffer.byteLength(outputText) > MAX_EXTRACTED_DOCUMENT_BYTES)
+      throw new Error("PDF document export exceeds the 32 MB output safety limit.");
     await mkdir(path.dirname(output), { recursive: true });
     await writeFile(output, outputText, "utf8");
   } finally {
@@ -425,10 +475,16 @@ async function tabularTextForPdf(input: string): Promise<string> {
 }
 
 async function convertPdfToPdf(input: string, output: string): Promise<void> {
-  const source = await PDFDocument.load(await (await import("node:fs/promises")).readFile(input));
+  const info = await stat(input);
+  if (!info.isFile() || info.size > MAX_PDF_INPUT_BYTES)
+    throw new Error("PDF re-saving is limited to regular files no larger than 250 MB.");
+  const source = await PDFDocument.load(await readFile(input));
+  if (source.getPageCount() > 1_000) throw new Error("PDF re-saving is limited to 1,000 pages.");
   const bytes = await source.save({ useObjectStreams: true });
+  if (bytes.byteLength > 512 * 1024 * 1024)
+    throw new Error("Re-saved PDF exceeds the 512 MB output safety limit.");
   await mkdir(path.dirname(output), { recursive: true });
-  await (await import("node:fs/promises")).writeFile(output, bytes);
+  await writeFile(output, bytes);
 }
 
 async function convertVideoToImage(input: string, output: string, format: string): Promise<void> {
@@ -456,6 +512,9 @@ async function convertVideoToImage(input: string, output: string, format: string
 }
 
 async function convertPdfToImage(input: string, output: string, format: string): Promise<void> {
+  const info = await stat(input);
+  if (!info.isFile() || info.size > MAX_PDF_INPUT_BYTES)
+    throw new Error("PDF page rendering is limited to regular files no larger than 250 MB.");
   if (!["jpg", "jpeg", "png"].includes(format))
     throw new Error("PDF page output currently supports JPG or PNG in the generic converter.");
   const pdftoppm = await requireExecutable(["pdftoppm.exe", "pdftoppm"], "Poppler pdftoppm", [
@@ -477,7 +536,7 @@ async function convertPdfToImage(input: string, output: string, format: string):
   }
 }
 
-async function runGenericConversion(
+async function performGenericConversion(
   input: string,
   output: string,
   overwrite: boolean,
@@ -492,8 +551,8 @@ async function runGenericConversion(
   const outputExtension = extension(path.basename(destination).match(/\.([a-z0-9.]+)$/)?.[1] ?? "");
   if (!outputExtension) throw new Error("The output path must include a target extension.");
   if (source === destination) throw new Error("Input and output paths must be different.");
-  if (!overwrite) await ensureDifferentPaths(source, destination);
-  else await rm(destination, { force: true });
+  const sourceInfo = await stat(source);
+  if (!sourceInfo.isFile()) throw new Error("The input path is not a regular file.");
   const sourceFamily = familyFor(inputExtension);
   const targetFamily = familyFor(outputExtension);
   const directory = path.dirname(destination);
@@ -570,6 +629,8 @@ async function runGenericConversion(
     PLAIN_TEXT_INPUTS.has(inputExtension) &&
     ["md", "markdown", "html", "htm", "xhtml"].includes(outputExtension)
   ) {
+    if (sourceInfo.size > MAX_EXTRACTED_DOCUMENT_BYTES)
+      throw new Error("Text and markup conversion is limited to 32 MB per input file.");
     const sourceText = await readFile(source, "utf8");
     const htmlInput = ["html", "htm", "xhtml"].includes(inputExtension);
     const markdownInput = ["md", "markdown"].includes(inputExtension);
@@ -587,6 +648,8 @@ async function runGenericConversion(
     return;
   }
   if (outputExtension === "pdf" && PLAIN_TEXT_INPUTS.has(inputExtension)) {
+    if (sourceInfo.size > 4 * 1024 * 1024)
+      throw new Error("Text-to-PDF conversion is limited to 4 MB of UTF-8 source text.");
     let text = await readFile(source, "utf8");
     if (["html", "htm", "xhtml"].includes(inputExtension)) {
       text = text
@@ -838,6 +901,29 @@ async function runGenericConversion(
   );
 }
 
+async function runGenericConversion(
+  input: string,
+  output: string,
+  overwrite: boolean,
+): Promise<void> {
+  const source = path.resolve(input);
+  const destination = path.resolve(output);
+  const outputExtension = extension(path.basename(destination).match(/\.([a-z0-9.]+)$/)?.[1] ?? "");
+  if (!outputExtension) throw new Error("The output path must include a target extension.");
+  if (source === destination) throw new Error("Input and output paths must be different.");
+  const sourceInfo = await stat(source);
+  if (!sourceInfo.isFile()) throw new Error("The input path is not a regular file.");
+  if (!overwrite) await ensureDifferentPaths(source, destination);
+  const stagingDirectory = await createOutputStagingDirectory(path.dirname(destination));
+  const stagedPath = path.join(stagingDirectory, `converted.${outputExtension}`);
+  try {
+    await performGenericConversion(source, stagedPath, overwrite);
+    await commitStagedOutput(stagedPath, destination, overwrite);
+  } finally {
+    await rm(stagingDirectory, { recursive: true, force: true });
+  }
+}
+
 export async function runConvertCommand(argv: string[]): Promise<void> {
   const command = new Command("convert");
   command
@@ -901,30 +987,58 @@ export async function convertFile(
           message: "Output already exists.",
         };
       }
-      await rm(outputPath, { force: true });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
 
+    if (sourceInfo.size > 512 * 1024 * 1024)
+      throw new Error("Image inputs are limited to 512 MB per file in the CLI.");
     const magick = await requireExecutable(["magick.exe", "magick"], "ImageMagick", ["-version"]);
     await mkdir(destinationDirectory, { recursive: true });
-    const args = [`${sourcePath}[0]`, "-auto-orient"];
+    const stagingDirectory = await createOutputStagingDirectory(destinationDirectory);
+    const stagedPath = path.join(stagingDirectory, path.basename(outputPath));
+    const args = [
+      "-limit",
+      "memory",
+      "512MiB",
+      "-limit",
+      "map",
+      "1GiB",
+      "-limit",
+      "disk",
+      "2GiB",
+      "-limit",
+      "thread",
+      "2",
+      "-limit",
+      "area",
+      "100MP",
+      `${sourcePath}[0]`,
+      "-auto-orient",
+    ];
     if (options.width || options.height) {
-      const width = options.width ? String(options.width) : "100000";
-      const height = options.height ? String(options.height) : "100000";
+      const width = options.width ? String(options.width) : "16384";
+      const height = options.height ? String(options.height) : "16384";
       args.push("-resize", `${width}x${height}>`);
     }
     if (options.compression) args.push("-quality", String(options.quality));
     if (options.metadata === "strip") args.push("-strip");
-    args.push(outputPath);
-    await runLocal(magick, args, 30 * 60 * 1000, 32 * 1024 * 1024);
-    const outputInfo = await stat(outputPath);
-    return {
-      status: "converted",
-      outputPath,
-      sourceBytes: sourceInfo.size,
-      outputBytes: outputInfo.size,
-    };
+    args.push(stagedPath);
+    try {
+      await runLocal(magick, args, 30 * 60 * 1000, 32 * 1024 * 1024);
+      const outputInfo = await stat(stagedPath);
+      if (outputInfo.size > 512 * 1024 * 1024)
+        throw new Error("Image outputs are limited to 512 MB per file in the CLI.");
+      const outputBytes = await commitStagedOutput(stagedPath, outputPath, overwrite);
+      return {
+        status: "converted",
+        outputPath,
+        sourceBytes: sourceInfo.size,
+        outputBytes,
+      };
+    } finally {
+      await rm(stagingDirectory, { recursive: true, force: true });
+    }
   } catch (error) {
     return {
       status: "failed",

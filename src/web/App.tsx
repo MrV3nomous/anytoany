@@ -6,6 +6,15 @@ import {
   UNIVERSAL_FORMAT_CATALOG,
 } from "../core/universal-catalog.js";
 import {
+  isBrowserBatchFileAllowed,
+  isDesktopBatchFileAllowed,
+  MAX_BROWSER_BATCH_FILE_BYTES,
+  MAX_BROWSER_BATCH_FILES,
+  MAX_BROWSER_BATCH_OUTPUTS,
+  MAX_BROWSER_BATCH_SOURCE_BYTES,
+  MAX_DESKTOP_BATCH_FILES,
+} from "./batch-policy.js";
+import {
   type BrowserSupport,
   type BrowserTarget,
   browserBatchKeyForFamily,
@@ -20,12 +29,25 @@ import {
 import {
   type BrowserConversionResult,
   type BrowserConvertOptions,
+  cancelBrowserConversions,
   convertInBrowser,
   detectBrowserImageEncoders,
   detectBrowserImageFormats,
 } from "./browser-convert.js";
 import { convertMediaInBrowser } from "./media-convert.js";
-import { resolveOutputTargets } from "./output-selection.js";
+import {
+  reconcileGroupOutputSelection,
+  reconcileOutputSelection,
+  resolveOutputTargets,
+} from "./output-selection.js";
+import {
+  clearStoredOutputsForSession,
+  deleteStoredOutputs,
+  pruneStaleStoredOutputs,
+  readStoredOutput,
+  requestPersistentResultStorage,
+  writeStoredOutput,
+} from "./result-store.js";
 import { createZipInWorker } from "./zip-client.js";
 
 interface QueueItem {
@@ -37,15 +59,23 @@ interface QueueItem {
   inputFormatLabel: string;
   selected: boolean;
   status: "ready" | "converting" | "done" | "error";
+  desktopSourceId?: string;
+  desktopThumbnailDataUrl?: string | null;
   results?: ConvertedOutput[];
   targetOverride?: string[];
   error?: string;
+}
+interface StoredConversionResult extends Omit<BrowserConversionResult, "blob"> {
+  storageKey?: string;
+  desktopOutputId?: string;
+  previewDataUrl?: string | null;
+  outputDirectoryLabel?: string;
 }
 interface ConvertedOutput {
   targetId: string;
   targetLabel: string;
   signature: string;
-  result: BrowserConversionResult;
+  result: StoredConversionResult;
 }
 interface FileGroup {
   key: string;
@@ -62,10 +92,16 @@ const HERO_CTA_LINES = [
   "Make formats fit.",
   "Files, made flexible.",
 ] as const;
-const MAX_FILES = 50;
-const MAX_SOURCE_BYTES = 100 * 1024 * 1024;
-const MAX_FILE_BYTES = 75 * 1024 * 1024;
-const MAX_RESULT_BYTES = 250 * 1024 * 1024;
+const FILE_PAGE_SIZE = 50;
+const GROUP_PAGE_SIZE = 10;
+const QUEUE_UPDATE_INTERVAL = 100;
+const PROGRESS_UPDATE_INTERVAL = 500;
+let queueItemSequence = 0;
+let outputKeySequence = 0;
+const RESULT_SESSION_ID =
+  typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${performance.now().toString(36)}`;
 const SIMPLE_TARGET_PREFERENCES: Partial<Record<FileFamily | "unknown", readonly string[]>> = {
   image: [
     "jpg",
@@ -102,6 +138,9 @@ const SIMPLE_TARGET_PREFERENCES: Partial<Record<FileFamily | "unknown", readonly
   ],
   pdf: [
     "pdf",
+    "pdf-docx",
+    "pdf-doc",
+    "pdf-ocr-docx",
     "pdf-txt",
     "pdf-html",
     "pdf-md",
@@ -208,11 +247,65 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
-function makeFileKey(file: File): string {
-  return `${file.webkitRelativePath || file.name}:${file.size}:${file.lastModified}`;
-}
 function makeId(file: File): string {
-  return `${makeFileKey(file)}:${Math.random().toString(36).slice(2)}`;
+  const token =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${++queueItemSequence}-${Math.random().toString(36).slice(2)}`;
+  return `${file.webkitRelativePath || file.name}:${file.size}:${file.lastModified}:${token}`;
+}
+function makeOutputStorageKey(itemId: string, targetId: string): string {
+  const token =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${++outputKeySequence}-${Math.random().toString(36).slice(2)}`;
+  return `${RESULT_SESSION_ID}:${itemId}:${targetId}:${token}`;
+}
+async function resolveOutputBlob(result: StoredConversionResult): Promise<Blob> {
+  if (!result.storageKey) {
+    throw new Error(
+      "This output is stored as a file on your computer. Open its output location instead.",
+    );
+  }
+  const blob = await readStoredOutput(result.storageKey);
+  if (!blob)
+    throw new Error(
+      `The stored output ${result.fileName} is no longer available. Convert this file again.`,
+    );
+  return blob;
+}
+
+function storedOutputKeys(outputs: ConvertedOutput[]): string[] {
+  return outputs.flatMap((output) => (output.result.storageKey ? [output.result.storageKey] : []));
+}
+function safeDirectoryName(value: string): string {
+  let name = Array.from(value, (character) => {
+    const codePoint = character.codePointAt(0) ?? 0;
+    return codePoint <= 0x1f || codePoint === 0x7f ? "_" : character;
+  })
+    .join("")
+    .replace(/[<>:"/\\|?*]/g, "_")
+    .replace(/[. ]+$/g, "")
+    .trim();
+  if (!name) name = "converted";
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = `_${name}`;
+  return name.slice(0, 180);
+}
+function uniquePathName(path: string, used: Set<string>): string {
+  const parts = path.split("/");
+  const filename = parts.pop() ?? "converted";
+  const dot = filename.lastIndexOf(".");
+  const stem = dot > 0 ? filename.slice(0, dot) : filename;
+  const extension = dot > 0 ? filename.slice(dot) : "";
+  let candidate = path;
+  let suffix = 2;
+  while (used.has(candidate.toLocaleLowerCase("en-US"))) {
+    parts.push(`${stem} (${suffix++})${extension}`);
+    candidate = parts.join("/");
+    parts.pop();
+  }
+  used.add(candidate.toLocaleLowerCase("en-US"));
+  return candidate;
 }
 function downloadBlob(blob: Blob, name: string): void {
   const url = URL.createObjectURL(blob);
@@ -262,86 +355,564 @@ function useObjectUrl(blob: Blob, enabled: boolean): string {
   return url;
 }
 
-function FilePreview({ blob, label, extension }: { blob: Blob; label: string; extension: string }) {
-  const previewable = /^(image|video|audio)\//i.test(blob.type);
+const PREVIEW_IMAGE_EXTENSIONS = new Set([
+  "jpg",
+  "jpeg",
+  "jpe",
+  "jfif",
+  "png",
+  "apng",
+  "webp",
+  "avif",
+  "gif",
+  "bmp",
+  "dib",
+  "svg",
+  "tif",
+  "tiff",
+  "heic",
+  "heif",
+  "psd",
+  "psb",
+  "jp2",
+  "jxl",
+  "ico",
+  "icns",
+  "tga",
+  "dds",
+  "raw",
+  "dng",
+  "cr2",
+  "nef",
+  "arw",
+  "orf",
+  "rw2",
+  "raf",
+]);
+const PREVIEW_VIDEO_EXTENSIONS = new Set([
+  "mp4",
+  "m4v",
+  "mov",
+  "webm",
+  "ogv",
+  "mkv",
+  "avi",
+  "mpeg",
+  "mpg",
+  "3gp",
+]);
+const PREVIEW_AUDIO_EXTENSIONS = new Set([
+  "mp3",
+  "wav",
+  "ogg",
+  "oga",
+  "opus",
+  "m4a",
+  "aac",
+  "flac",
+  "wma",
+  "aiff",
+  "aif",
+]);
+
+const PREVIEW_MIME_BY_EXTENSION: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  jpe: "image/jpeg",
+  jfif: "image/jpeg",
+  png: "image/png",
+  apng: "image/apng",
+  webp: "image/webp",
+  avif: "image/avif",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  dib: "image/bmp",
+  svg: "image/svg+xml",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  heic: "image/heic",
+  heif: "image/heif",
+  ico: "image/x-icon",
+  jp2: "image/jp2",
+  jxl: "image/jxl",
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  ogv: "video/ogg",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  mpeg: "video/mpeg",
+  mpg: "video/mpeg",
+  "3gp": "video/3gpp",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  flac: "audio/flac",
+  wma: "audio/x-ms-wma",
+  aiff: "audio/aiff",
+  aif: "audio/aiff",
+};
+
+const AUDIO_WAVEFORM_BARS = Array.from({ length: 25 }, (_, position) => ({
+  id: `audio-bar-${position + 1}`,
+  position,
+}));
+
+function FilePreview({
+  blob,
+  label,
+  extension,
+  previewEnabled = true,
+  nativePreviewDataUrl,
+  nativeSourceId,
+  onNativeSourceRegistered,
+  ensureNativeSource,
+  skipVideoObjectUrl = false,
+}: {
+  blob: Blob;
+  label: string;
+  extension: string;
+  previewEnabled?: boolean;
+  nativePreviewDataUrl?: string | null;
+  nativeSourceId?: string;
+  onNativeSourceRegistered?: (sourceId: string) => void;
+  ensureNativeSource?: () => Promise<string>;
+  skipVideoObjectUrl?: boolean;
+}) {
   const normalizedExtension = extension.replace(/^\./, "").toLowerCase();
+  const detectedMime = blob.type.toLowerCase();
+  const mime =
+    detectedMime && detectedMime !== "application/octet-stream"
+      ? detectedMime
+      : PREVIEW_MIME_BY_EXTENSION[normalizedExtension] || detectedMime;
+  const isImage = mime.startsWith("image/") || PREVIEW_IMAGE_EXTENSIONS.has(normalizedExtension);
+  const isVideo = mime.startsWith("video/") || PREVIEW_VIDEO_EXTENSIONS.has(normalizedExtension);
+  const isAudio = mime.startsWith("audio/") || PREVIEW_AUDIO_EXTENSIONS.has(normalizedExtension);
+  const previewable = previewEnabled && (isImage || isVideo);
+  const [isVisible, setIsVisible] = useState(false);
+  const [generatedNativePreview, setGeneratedNativePreview] = useState<string | null>(null);
+  const resolvedNativePreview = nativePreviewDataUrl ?? generatedNativePreview;
+  const onNativeSourceRegisteredRef = useRef(onNativeSourceRegistered);
+  onNativeSourceRegisteredRef.current = onNativeSourceRegistered;
+  const ensureNativeSourceRef = useRef(ensureNativeSource);
+  ensureNativeSourceRef.current = ensureNativeSource;
+  const [mediaState, setMediaState] = useState<{
+    blob: Blob;
+    failed: boolean;
+    poster: string;
+  }>({ blob, failed: false, poster: "" });
+  const mediaFailed = mediaState.blob === blob && mediaState.failed;
+  const videoPoster = mediaState.blob === blob ? mediaState.poster : "";
+  const previewRef = useRef<HTMLDivElement | null>(null);
+  const url = useObjectUrl(
+    blob,
+    previewable &&
+      isVisible &&
+      !mediaFailed &&
+      !resolvedNativePreview &&
+      !(skipVideoObjectUrl && isVideo),
+  );
+
+  useEffect(() => {
+    const element = previewRef.current;
+    if (!previewEnabled || !element) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setIsVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [previewEnabled]);
+
+  useEffect(() => {
+    if (!isVisible || resolvedNativePreview || !previewEnabled || (!isVideo && !isAudio)) return;
+    const desktop = window.anytoanyDesktop;
+    if (!desktop) return;
+    let active = true;
+    void (async () => {
+      let sourceId = nativeSourceId;
+      if (!sourceId && ensureNativeSourceRef.current) {
+        sourceId = await ensureNativeSourceRef.current();
+      } else if (!sourceId) {
+        const registered = await desktop.registerFile(blob as File);
+        sourceId = registered.sourceId;
+        if (!active) {
+          await desktop.unregisterFile(sourceId).catch(() => undefined);
+          return;
+        }
+        onNativeSourceRegisteredRef.current?.(sourceId);
+      }
+      if (!active) return;
+      const preview = await desktop.createMediaThumbnail(sourceId);
+      if (active && preview) setGeneratedNativePreview(preview);
+    })().catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [blob, nativeSourceId, isVisible, resolvedNativePreview, previewEnabled, isVideo, isAudio]);
+
+  useEffect(() => {
+    if (!isVideo || !url || mediaFailed) return;
+    let active = true;
+    let seekRequested = false;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+
+    const captureFrame = () => {
+      if (!active || !video.videoWidth || !video.videoHeight) return;
+      const canvas = document.createElement("canvas");
+      const scale = Math.min(480 / video.videoWidth, 270 / video.videoHeight, 1);
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      const context = canvas.getContext("2d");
+      if (!context) return;
+      try {
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        setMediaState({ blob, failed: false, poster: canvas.toDataURL("image/jpeg", 0.72) });
+      } catch {
+        return;
+      }
+    };
+    const onLoadedMetadata = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        try {
+          video.currentTime = Math.min(0.2, video.duration / 2);
+          seekRequested = true;
+        } catch {
+          captureFrame();
+        }
+      } else {
+        captureFrame();
+      }
+    };
+    const onLoadedData = () => {
+      if (!seekRequested) captureFrame();
+    };
+    const onSeeked = () => captureFrame();
+    const onError = () => {
+      if (active) setMediaState({ blob, failed: true, poster: "" });
+    };
+
+    video.addEventListener("loadedmetadata", onLoadedMetadata, { once: true });
+    video.addEventListener("loadeddata", onLoadedData);
+    video.addEventListener("seeked", onSeeked, { once: true });
+    video.addEventListener("error", onError);
+    video.src = url;
+    video.load();
+
+    return () => {
+      active = false;
+      video.pause();
+      video.removeEventListener("loadedmetadata", onLoadedMetadata);
+      video.removeEventListener("loadeddata", onLoadedData);
+      video.removeEventListener("seeked", onSeeked);
+      video.removeEventListener("error", onError);
+      video.removeAttribute("src");
+      video.load();
+    };
+  }, [blob, isVideo, url, mediaFailed]);
+
   const isDocumentFile =
     /^(docm?|docx|dotx?|odt|rtf|txt|md|markdown|pdf|csv|tsv|xlsm?|xlsx|ods|pptm?|pptx|odp|epub|mobi|html?|xml|json|ya?ml)$/i.test(
       normalizedExtension,
-    ) ||
-    /^(application\/(pdf|msword|vnd\.openxmlformats-officedocument\.|vnd\.oasis\.opendocument)|text\/)/i.test(
-      blob.type,
     );
-  const placeholderDetail = isDocumentFile ? "Document file" : blob.type || "Local file";
-  const url = useObjectUrl(blob, previewable);
-  const [failedBlob, setFailedBlob] = useState<Blob | null>(null);
-  const mediaFailed = failedBlob === blob;
+  let placeholderDetail = mime && mime !== "application/octet-stream" ? mime : "Local file";
+  if (isImage || PREVIEW_IMAGE_EXTENSIONS.has(normalizedExtension))
+    placeholderDetail = "Image file";
+  else if (isVideo || PREVIEW_VIDEO_EXTENSIONS.has(normalizedExtension))
+    placeholderDetail = "Video file";
+  else if (isAudio || PREVIEW_AUDIO_EXTENSIONS.has(normalizedExtension))
+    placeholderDetail = "Audio file";
+  else if (isDocumentFile) placeholderDetail = "Document file";
+  let placeholderKind = "file";
+  if (PREVIEW_IMAGE_EXTENSIONS.has(normalizedExtension)) placeholderKind = "image";
+  else if (PREVIEW_VIDEO_EXTENSIONS.has(normalizedExtension)) placeholderKind = "video";
+  else if (PREVIEW_AUDIO_EXTENSIONS.has(normalizedExtension)) placeholderKind = "audio";
+  else if (normalizedExtension === "pdf") placeholderKind = "pdf";
+  else if (/^(doc|docx|odt|rtf|txt|md)$/i.test(normalizedExtension)) placeholderKind = "document";
+  else if (/^(xls|xlsx|csv|tsv|ods)$/i.test(normalizedExtension)) placeholderKind = "spreadsheet";
+  else if (/^(ppt|pptx|odp)$/i.test(normalizedExtension)) placeholderKind = "presentation";
+  else if (/^(zip|7z|rar|tar|gz|bz2|xz)$/i.test(normalizedExtension)) placeholderKind = "archive";
+  else if (/^(epub|mobi|azw|azw3)$/i.test(normalizedExtension)) placeholderKind = "ebook";
+  else if (/^(ttf|otf|woff|woff2)$/i.test(normalizedExtension)) placeholderKind = "font";
+  else if (/^(glb|gltf|obj|stl|fbx|3mf)$/i.test(normalizedExtension)) placeholderKind = "model";
+  else if (/^(dwg|dxf|step|stp|iges|igs)$/i.test(normalizedExtension)) placeholderKind = "cad";
+  const placeholderSymbol: Record<string, string> = {
+    image: "▧",
+    video: "▶",
+    audio: "♫",
+    pdf: "PDF",
+    document: "DOC",
+    spreadsheet: "XLS",
+    presentation: "PPT",
+    archive: "ZIP",
+    ebook: "BOOK",
+    font: "Aa",
+    model: "3D",
+    cad: "CAD",
+    file: "FILE",
+  };
 
-  if (blob.type.startsWith("image/") && url && !mediaFailed) {
+  if (resolvedNativePreview && previewEnabled && (isVideo || isAudio)) {
     return (
-      <img
-        className="file-preview-media"
-        src={url}
-        alt={label}
-        loading="lazy"
-        decoding="async"
-        onError={() => setFailedBlob(blob)}
-      />
+      <div
+        className={`file-preview-frame ${isVideo ? "file-preview-video-frame" : "file-preview-audio-frame"}`}
+        ref={previewRef}
+      >
+        <img
+          className="file-preview-media"
+          src={resolvedNativePreview}
+          alt={`${label} ${isVideo ? "video thumbnail" : "audio waveform"}`}
+          loading="lazy"
+          decoding="async"
+        />
+        {isVideo && (
+          <span className="file-preview-video-badge" aria-hidden="true">
+            VIDEO
+          </span>
+        )}
+      </div>
     );
   }
-  if (blob.type.startsWith("video/") && url && !mediaFailed) {
+  if (isImage && url && !mediaFailed) {
     return (
-      <video
-        className="file-preview-media"
-        src={url}
-        controls
-        playsInline
-        preload="none"
-        aria-label={label}
-        onError={() => setFailedBlob(blob)}
-      >
-        <track kind="captions" src="data:text/vtt,WEBVTT" />
-      </video>
+      <div className="file-preview-frame" ref={previewRef}>
+        <img
+          className="file-preview-media"
+          src={url}
+          alt={label}
+          loading="lazy"
+          decoding="async"
+          onError={() => setMediaState({ blob, failed: true, poster: "" })}
+        />
+      </div>
     );
   }
-  if (blob.type.startsWith("audio/") && url && !mediaFailed) {
+  if (isVideo && url && !mediaFailed) {
     return (
-      <audio
-        className="file-preview-audio"
-        src={url}
-        controls
-        preload="none"
-        aria-label={label}
-        onError={() => setFailedBlob(blob)}
-      >
-        <track kind="captions" src="data:text/vtt,WEBVTT" />
-      </audio>
+      <div className="file-preview-frame file-preview-video-frame" ref={previewRef}>
+        {videoPoster ? (
+          <img className="file-preview-media" src={videoPoster} alt={`${label} video thumbnail`} />
+        ) : (
+          <div
+            className="file-preview-placeholder file-preview-video-pending"
+            role="img"
+            aria-label={`${label} video thumbnail`}
+          >
+            <span className="file-preview-symbol">▶</span>
+            <strong>{normalizedExtension.toUpperCase() || "VIDEO"}</strong>
+            <small>Preparing thumbnail</small>
+          </div>
+        )}
+        <span className="file-preview-video-badge" aria-hidden="true">
+          VIDEO
+        </span>
+      </div>
+    );
+  }
+  if (isAudio && previewEnabled && !mediaFailed) {
+    return (
+      <div className="file-preview-frame file-preview-audio-frame" ref={previewRef}>
+        <div className="audio-preview-art" role="img" aria-label={`${label} audio preview`}>
+          <span aria-hidden="true">♫</span>
+          <div className="audio-waveform" aria-hidden="true">
+            {AUDIO_WAVEFORM_BARS.map((bar) => (
+              <i
+                key={bar.id}
+                style={{
+                  height: `${18 + ((bar.position * 17 + normalizedExtension.length * 11) % 56)}%`,
+                }}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
     );
   }
 
   return (
-    <div className="file-preview-placeholder" aria-hidden="true">
-      <span>{normalizedExtension.slice(0, 6).toUpperCase() || "FILE"}</span>
+    <div
+      className={`file-preview-placeholder file-preview-${placeholderKind}`}
+      ref={previewRef}
+      role="img"
+      aria-label={`${placeholderDetail} file`}
+    >
+      <span className="file-preview-symbol">{placeholderSymbol[placeholderKind]}</span>
+      <strong>{normalizedExtension.toUpperCase() || "FILE"}</strong>
       <small>{placeholderDetail}</small>
     </div>
   );
 }
-
 function ConvertedPreview({
   output,
   onDownload,
   onRemove,
   disabled,
+  previewEnabled,
 }: {
   output: ConvertedOutput;
   onDownload: () => void;
   onRemove: () => void;
   disabled: boolean;
+  previewEnabled: boolean;
 }) {
-  const extension = fileExtension(output.result.fileName);
+  const extension = fileExtension(output.result.fileName).toLowerCase();
+  const mimeType = output.result.mimeType.toLowerCase();
+  const isImageOutput = mimeType.startsWith("image/") || PREVIEW_IMAGE_EXTENSIONS.has(extension);
+  const isVideoOutput = mimeType.startsWith("video/") || PREVIEW_VIDEO_EXTENSIONS.has(extension);
+  const isAudioOutput = mimeType.startsWith("audio/") || PREVIEW_AUDIO_EXTENSIONS.has(extension);
+  const cardRef = useRef<HTMLElement | null>(null);
+  const previewKey =
+    output.result.storageKey ?? output.result.desktopOutputId ?? output.result.fileName;
+  const [preview, setPreview] = useState<{ key: string; blob: Blob | null }>({
+    key: previewKey,
+    blob: null,
+  });
+  const [nativePreview, setNativePreview] = useState<{ key: string; dataUrl: string | null }>({
+    key: previewKey,
+    dataUrl: null,
+  });
+  const previewBlob = preview.key === previewKey ? preview.blob : null;
+  const nativePreviewDataUrl = nativePreview.key === previewKey ? nativePreview.dataUrl : null;
+  const audioPreviewBlob = useMemo(
+    () =>
+      new Blob([], {
+        type: mimeType || PREVIEW_MIME_BY_EXTENSION[extension] || "application/octet-stream",
+      }),
+    [extension, mimeType],
+  );
+  const visualPreviewBlob =
+    previewEnabled && !nativePreviewDataUrl
+      ? (previewBlob ?? (isAudioOutput && !output.result.previewDataUrl ? audioPreviewBlob : null))
+      : null;
+  useEffect(() => {
+    const outputId = output.result.desktopOutputId;
+    if (!previewEnabled || !outputId || (!isImageOutput && !isVideoOutput && !isAudioOutput)) {
+      setNativePreview({ key: previewKey, dataUrl: null });
+      return;
+    }
+    const desktop = window.anytoanyDesktop;
+    if (!desktop) return;
+    let active = true;
+    let requested = false;
+    const load = () => {
+      if (requested) return;
+      requested = true;
+      void desktop
+        .createOutputThumbnail(outputId)
+        .then((dataUrl) => {
+          if (active) setNativePreview({ key: previewKey, dataUrl });
+        })
+        .catch(() => {
+          if (active) setNativePreview({ key: previewKey, dataUrl: null });
+        });
+    };
+    if (typeof IntersectionObserver === "undefined") {
+      load();
+      return () => {
+        active = false;
+      };
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          load();
+        }
+      },
+      { rootMargin: "160px" },
+    );
+    const element = cardRef.current;
+    if (element) observer.observe(element);
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [
+    output.result.desktopOutputId,
+    previewKey,
+    isImageOutput,
+    isVideoOutput,
+    isAudioOutput,
+    previewEnabled,
+  ]);
+  useEffect(() => {
+    if (!previewEnabled || (!isImageOutput && !isVideoOutput) || !output.result.storageKey) {
+      setPreview({ key: previewKey, blob: null });
+      return;
+    }
+    let active = true;
+    const load = () => {
+      void readStoredOutput(output.result.storageKey as string)
+        .then((blob) => {
+          if (active) setPreview({ key: previewKey, blob });
+        })
+        .catch(() => {
+          if (active) setPreview({ key: previewKey, blob: null });
+        });
+    };
+    if (typeof IntersectionObserver === "undefined") {
+      load();
+      return () => {
+        active = false;
+      };
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          load();
+        }
+      },
+      { rootMargin: "160px" },
+    );
+    const element = cardRef.current;
+    if (element) observer.observe(element);
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [output.result.storageKey, previewKey, isImageOutput, isVideoOutput, previewEnabled]);
   return (
-    <article className="converted-preview-card">
-      <FilePreview blob={output.result.blob} label={output.result.fileName} extension={extension} />
+    <article className="converted-preview-card" ref={cardRef}>
+      {(output.result.previewDataUrl || nativePreviewDataUrl) && previewEnabled ? (
+        <div className="file-preview-frame">
+          <img
+            className="file-preview-media"
+            src={output.result.previewDataUrl || nativePreviewDataUrl || undefined}
+            alt={`${output.result.fileName} preview`}
+            loading="lazy"
+            decoding="async"
+          />
+        </div>
+      ) : visualPreviewBlob ? (
+        <FilePreview
+          blob={visualPreviewBlob}
+          label={output.result.fileName}
+          extension={extension}
+        />
+      ) : (
+        <div className="file-preview-placeholder" aria-hidden="true">
+          <span>{extension.toUpperCase()}</span>
+          <small>Stored locally</small>
+        </div>
+      )}
       <div className="converted-preview-info">
         <strong title={output.result.fileName}>{output.result.fileName}</strong>
         <span className="converted-preview-meta">
@@ -354,8 +925,8 @@ function ConvertedPreview({
           className="preview-download-button"
           type="button"
           onClick={onDownload}
-          aria-label={`Download ${output.result.fileName}`}
-          title={`Download ${output.result.fileName}`}
+          aria-label={`${output.result.desktopOutputId ? "Open output location for" : "Download"} ${output.result.fileName}`}
+          title={`${output.result.desktopOutputId ? "Open output location" : "Download"}: ${output.result.fileName}`}
           disabled={disabled}
         >
           <span aria-hidden="true">↓</span>
@@ -378,15 +949,29 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef(false);
+  const activeNativeJobIdRef = useRef<string | null>(null);
+  const activeOcrConversionRef = useRef(false);
+  const pendingDesktopRegistrationsRef = useRef<Map<string, Promise<string>>>(new Map());
+  const mountedRef = useRef(true);
   const busyRef = useRef(false);
   const autoConvertTimersRef = useRef<Map<string, number>>(new Map());
   const groupAutoConvertTimersRef = useRef<Map<string, number>>(new Map());
   const groupRevisionRef = useRef<Map<string, number>>(new Map());
   const itemRevisionRef = useRef<Map<string, number>>(new Map());
-  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [queue, setQueueState] = useState<QueueItem[]>([]);
+  const queueRef = useRef<QueueItem[]>([]);
+  const setQueue = (update: QueueItem[] | ((current: QueueItem[]) => QueueItem[])) => {
+    const next = typeof update === "function" ? update(queueRef.current) : update;
+    queueRef.current = next;
+    setQueueState(next);
+  };
+  const [queueStructureVersion, setQueueStructureVersion] = useState(0);
+  const [filePageByGroup, setFilePageByGroup] = useState<Record<string, number>>({});
+  const [groupPage, setGroupPage] = useState(0);
   const [dirtyGroupKeys, setDirtyGroupKeys] = useState<Set<string>>(() => new Set());
   const [targetsByGroup, setTargetsByGroup] = useState<Record<string, BrowserTarget[]>>({});
   const [selectedTargets, setSelectedTargets] = useState<Record<string, string[]>>({});
+  const [pdfDocumentConversionAvailable, setPdfDocumentConversionAvailable] = useState(false);
   const [imageCodecLoading, setImageCodecLoading] = useState(false);
   const [imageCodecError, setImageCodecError] = useState("");
   const [batchTargets, setBatchTargets] = useState<Record<string, string[]>>({});
@@ -412,17 +997,43 @@ export default function App() {
     total: number;
   } | null>(null);
   const [notice, setNotice] = useState(
-    "Files are processed locally in your browser. Nothing is uploaded.",
+    "Files are processed locally on this device. Nothing is uploaded.",
   );
-  const retainedOutputBytesRef = useRef(0);
 
   useEffect(() => {
-    folderInputRef.current?.setAttribute("webkitdirectory", "");
+    const desktop = window.anytoanyDesktop;
+    if (!desktop?.isDesktop) return;
+    let active = true;
+    void desktop
+      .getRuntimeInfo()
+      .then((runtimeInfo) => {
+        if (active) setPdfDocumentConversionAvailable(runtimeInfo.pdfDocumentConversionAvailable);
+      })
+      .catch(() => {
+        if (active) setPdfDocumentConversionAvailable(false);
+      });
     return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    folderInputRef.current?.setAttribute("webkitdirectory", "");
+    void pruneStaleStoredOutputs().catch(() => undefined);
+    return () => {
+      mountedRef.current = false;
       for (const timer of autoConvertTimersRef.current.values()) window.clearTimeout(timer);
       autoConvertTimersRef.current.clear();
       for (const timer of groupAutoConvertTimersRef.current.values()) window.clearTimeout(timer);
       groupAutoConvertTimersRef.current.clear();
+      const desktop = window.anytoanyDesktop;
+      if (desktop) {
+        for (const item of queueRef.current) {
+          if (item.desktopSourceId)
+            void desktop.unregisterFile(item.desktopSourceId).catch(() => undefined);
+        }
+      }
     };
   }, []);
 
@@ -448,23 +1059,33 @@ export default function App() {
       return familyOrder || a.inputFormatLabel.localeCompare(b.inputFormatLabel);
     });
   }, [queue]);
+  const maxGroupPage = Math.max(0, Math.ceil(groups.length / GROUP_PAGE_SIZE) - 1);
+  const currentGroupPage = Math.min(groupPage, maxGroupPage);
+  const groupStart = currentGroupPage * GROUP_PAGE_SIZE;
+  const visibleGroups = groups.slice(groupStart, groupStart + GROUP_PAGE_SIZE);
 
-  const hasPendingGroupChanges = groups.some(
-    (group) =>
-      dirtyGroupKeys.has(group.key) &&
-      group.items.some(
-        (item) =>
-          item.selected &&
-          resolveOutputTargets(selectedTargets[group.key] ?? [], item.targetOverride).length > 0,
+  const hasPendingGroupChanges = useMemo(
+    () =>
+      groups.some(
+        (group) =>
+          dirtyGroupKeys.has(group.key) &&
+          group.items.some(
+            (item) =>
+              item.selected &&
+              resolveOutputTargets(selectedTargets[group.key] ?? [], item.targetOverride).length >
+                0,
+          ),
       ),
+    [groups, dirtyGroupKeys, selectedTargets],
   );
-  const hasActiveConversion = queue.some((item) => item.status === "converting");
+  const hasActiveConversion = useMemo(
+    () => queue.some((item) => item.status === "converting"),
+    [queue],
+  );
 
   const groupsRef = useRef(groups);
   groupsRef.current = groups;
-  const groupsSignature = groups
-    .map((group) => `${group.key}:${group.items.map((item) => makeFileKey(item.file)).join(",")}`)
-    .join("|");
+  const groupsSignature = String(queueStructureVersion);
   const groupsSignatureRef = useRef(groupsSignature);
   groupsSignatureRef.current = groupsSignature;
   const batchableFamilies = useMemo(() => {
@@ -570,15 +1191,10 @@ export default function App() {
       groupRevisionRef.current.set(key, (groupRevisionRef.current.get(key) ?? 0) + 1);
     if (!keys.size) return;
     cancelScheduledGroupConversions(groupKeys);
-    const releasedBytes = queue.reduce(
-      (sum, item) =>
-        keys.has(fileGroupKey(item.family, item.support, item.inputFormatId))
-          ? sum +
-            (item.results ?? []).reduce((fileSum, output) => fileSum + output.result.outputBytes, 0)
-          : sum,
-      0,
-    );
-    retainedOutputBytesRef.current = Math.max(0, retainedOutputBytesRef.current - releasedBytes);
+    const removedKeys = queue
+      .filter((item) => keys.has(fileGroupKey(item.family, item.support, item.inputFormatId)))
+      .flatMap((item) => storedOutputKeys(item.results ?? []));
+    void deleteStoredOutputs(removedKeys).catch(() => undefined);
     setQueue((current) =>
       current.map((item) =>
         keys.has(fileGroupKey(item.family, item.support, item.inputFormatId))
@@ -594,30 +1210,59 @@ export default function App() {
     const nextGroupTargets = chosen.includes(targetId)
       ? chosen.filter((id) => id !== targetId)
       : [...chosen, targetId];
+    const itemChanges = reconcileGroupOutputSelection(chosen, nextGroupTargets, group.items);
+    const changesByItem = new Map(itemChanges.map((change) => [change.itemId, change] as const));
+
+    void deleteStoredOutputs(
+      itemChanges.flatMap((change) => storedOutputKeys(change.removedResults)),
+    ).catch(() => undefined);
+
+    cancelScheduledGroupConversions([group.key]);
+    for (const change of itemChanges) {
+      itemRevisionRef.current.set(
+        change.itemId,
+        (itemRevisionRef.current.get(change.itemId) ?? 0) + 1,
+      );
+    }
+    setDirtyGroupKeys((current) => {
+      if (!current.has(group.key)) return current;
+      const next = new Set(current);
+      next.delete(group.key);
+      return next;
+    });
     setSelectedTargets((current) => ({ ...current, [group.key]: nextGroupTargets }));
-    invalidateGroupResults([group.key]);
     setQueue((current) =>
-      current.map((item) =>
-        fileGroupKey(item.family, item.support, item.inputFormatId) === group.key
-          ? { ...item, status: "ready", error: undefined }
-          : item,
-      ),
+      current.map((item) => {
+        const change = changesByItem.get(item.id);
+        if (!change) return item;
+        return {
+          ...item,
+          results: change.retainedResults,
+          status:
+            group.support === "browser" && item.selected && change.targetsToConvert.length > 0
+              ? "converting"
+              : change.retainedResults.length
+                ? "done"
+                : "ready",
+          error: undefined,
+        };
+      }),
     );
+
     const batchKey = browserBatchKeyForFamily(group.family);
     setBatchTargets((current) => ({ ...current, [batchKey]: [] }));
-    if (
-      group.items.some(
-        (item) =>
-          item.selected && resolveOutputTargets(nextGroupTargets, item.targetOverride).length > 0,
-      )
-    ) {
-      scheduleGroupConversion(group, nextGroupTargets);
-    } else {
-      setDirtyGroupKeys((current) => {
-        const next = new Set(current);
-        next.delete(group.key);
-        return next;
-      });
+
+    let scheduledCount = 0;
+    if (group.support === "browser") {
+      for (const change of itemChanges) {
+        if (!change.targetsToConvert.length) continue;
+        const item = group.items.find((entry) => entry.id === change.itemId);
+        if (!item?.selected) continue;
+        scheduleItemConversion(group, item, change.targetsToConvert);
+        scheduledCount += change.targetsToConvert.length;
+      }
+    }
+    if (!scheduledCount && !nextGroupTargets.length) {
       setNotice("No output formats are selected for this group.");
     }
   }
@@ -637,11 +1282,15 @@ export default function App() {
     const matchesGroup =
       nextTargets.length === inheritedTargets.length &&
       nextTargets.every((id) => inheritedTargets.includes(id));
-    const previousBytes = (item.results ?? []).reduce(
-      (sum, output) => sum + output.result.outputBytes,
-      0,
+    const selectionChange = reconcileOutputSelection(
+      currentTargets,
+      nextTargets,
+      item.results ?? [],
     );
-    retainedOutputBytesRef.current = Math.max(0, retainedOutputBytesRef.current - previousBytes);
+    const targetsToConvert = selectionChange.targetsToConvert;
+    void deleteStoredOutputs(storedOutputKeys(selectionChange.removedResults)).catch(
+      () => undefined,
+    );
     itemRevisionRef.current.set(itemId, (itemRevisionRef.current.get(itemId) ?? 0) + 1);
     setQueue((current) =>
       current.map((entry) =>
@@ -649,25 +1298,27 @@ export default function App() {
           ? {
               ...entry,
               targetOverride: matchesGroup ? undefined : nextTargets,
-              results: [],
+              results: selectionChange.retainedResults,
               status:
-                group.support === "browser" && item.selected && nextTargets.length
+                group.support === "browser" && item.selected && targetsToConvert.length
                   ? "converting"
-                  : "ready",
+                  : selectionChange.retainedResults.length
+                    ? "done"
+                    : "ready",
               error: undefined,
             }
           : entry,
       ),
     );
-    if (group.support === "browser" && item.selected && nextTargets.length) {
-      scheduleItemConversion(group, item, nextTargets);
+    if (group.support === "browser" && item.selected && targetsToConvert.length > 0) {
+      scheduleItemConversion(group, item, targetsToConvert);
     } else {
       cancelScheduledItemConversion(item.id);
-      setNotice(
-        nextTargets.length
-          ? "This file requires a specialist desktop conversion engine."
-          : `No output formats selected for ${item.file.name}.`,
-      );
+      if (group.support !== "browser" && nextTargets.length) {
+        setNotice("This file requires a specialist desktop conversion engine.");
+      } else if (!nextTargets.length) {
+        setNotice(`No output formats selected for ${item.file.name}.`);
+      }
     }
   }
 
@@ -675,11 +1326,16 @@ export default function App() {
     const item = queue.find((entry) => entry.id === itemId);
     if (!item) return;
     const inheritedTargets = selectedTargets[group.key] ?? [];
-    const previousBytes = (item.results ?? []).reduce(
-      (sum, output) => sum + output.result.outputBytes,
-      0,
+    const currentTargets = resolveOutputTargets(inheritedTargets, item.targetOverride);
+    const selectionChange = reconcileOutputSelection(
+      currentTargets,
+      inheritedTargets,
+      item.results ?? [],
     );
-    retainedOutputBytesRef.current = Math.max(0, retainedOutputBytesRef.current - previousBytes);
+    const targetsToConvert = selectionChange.targetsToConvert;
+    void deleteStoredOutputs(storedOutputKeys(selectionChange.removedResults)).catch(
+      () => undefined,
+    );
     itemRevisionRef.current.set(itemId, (itemRevisionRef.current.get(itemId) ?? 0) + 1);
     setQueue((current) =>
       current.map((entry) =>
@@ -687,11 +1343,13 @@ export default function App() {
           ? {
               ...entry,
               targetOverride: undefined,
-              results: [],
+              results: selectionChange.retainedResults,
               status:
-                group.support === "browser" && item.selected && inheritedTargets.length
+                group.support === "browser" && item.selected && targetsToConvert.length
                   ? "converting"
-                  : "ready",
+                  : selectionChange.retainedResults.length
+                    ? "done"
+                    : "ready",
               error: undefined,
             }
           : entry,
@@ -700,8 +1358,9 @@ export default function App() {
     setOpenFileTargets((current) => (current === itemId ? null : current));
     setFileFormatSearch((current) => ({ ...current, [itemId]: "" }));
     setShowAllFileTargets((current) => ({ ...current, [itemId]: false }));
-    if (group.support === "browser" && item.selected && inheritedTargets.length)
-      scheduleItemConversion(group, item, inheritedTargets);
+    if (group.support === "browser" && item.selected && targetsToConvert.length > 0) {
+      scheduleItemConversion(group, item, targetsToConvert);
+    }
   }
 
   function cancelScheduledItemConversion(itemId: string): void {
@@ -819,16 +1478,56 @@ export default function App() {
         );
       });
     const initialTargets: Record<string, BrowserTarget[]> = {};
+    const addDesktopPdfTargets = (group: FileGroup, options: BrowserTarget[]): BrowserTarget[] => {
+      if (
+        !pdfDocumentConversionAvailable ||
+        !window.anytoanyDesktop?.isDesktop ||
+        group.family !== "pdf"
+      )
+        return options;
+      return [
+        ...options,
+        {
+          id: "pdf-docx",
+          label: "Word document (DOCX)",
+          extension: "docx",
+          mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          description:
+            "Reconstruct selectable PDF text and page objects into an editable Word document for PDFs up to 512 MB. To preserve page appearance, LibreOffice may position text in editable text boxes; tables, columns and reading order can need manual correction. Scanned pages remain images and are not OCR-converted.",
+          engine: "document",
+          category: "Word documents",
+        },
+        {
+          id: "pdf-doc",
+          label: "Legacy Word document (DOC)",
+          extension: "doc",
+          mimeType: "application/msword",
+          description:
+            "Create a legacy Word document from PDFs up to 512 MB using LibreOffice Writer PDF Import. Layout and text positions may need manual correction; scanned pages remain images and are not OCR-converted.",
+          engine: "document",
+          category: "Word documents",
+        },
+        {
+          id: "pdf-ocr-docx",
+          label: "Scanned PDF → OCR Word (DOCX)",
+          extension: "docx",
+          mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          description:
+            "Use browser OCR to recognise scanned PDF pages, then create an editable flowing Word document. Limited to 75 MB and 50 pages. Original page layout, tables and graphics are not reconstructed.",
+          engine: "ocr-document",
+          category: "Word documents · OCR",
+        },
+      ];
+    };
 
-    // Render useful formats immediately. Rare image formats start with a safe
-    // inspection option while the extended codec catalogue is discovered.
     for (const group of initialGroups) {
       const files = group.items.map((item) => item.file);
       const options = getBrowserTargets(group.family, group.support, files, [], []);
-      initialTargets[group.key] =
+      const initialOptions =
         group.family === "image" && !canUseFastImageTargets(files)
           ? options.filter((target) => target.id === "inspect-txt")
           : options;
+      initialTargets[group.key] = addDesktopPdfTargets(group, initialOptions);
     }
 
     setTargetsByGroup(initialTargets);
@@ -841,8 +1540,7 @@ export default function App() {
         const files = group.items.map((item) => item.file);
         const deferredImage = group.family === "image" && !canUseFastImageTargets(files);
         const hasCurrentSelection = Object.hasOwn(current, group.key);
-        // Do not auto-select the temporary inspection option. The full codec
-        // catalogue will choose the proper image default when it is available.
+
         if (deferredImage) continue;
         const rememberedBatchTargets = batchTargets[browserBatchKeyForFamily(group.family)] ?? [];
         const currentTargets = current[group.key] ?? [];
@@ -896,14 +1594,13 @@ export default function App() {
           const immediateExtensions = new Set(
             immediateOptions.map((target) => target.extension.toLowerCase()),
           );
-          // Keep the quick native targets in place so a selection made while
-          // ImageMagick loads does not disappear or needlessly restart conversion.
+
           options = [
             ...immediateOptions,
             ...options.filter((target) => !immediateExtensions.has(target.extension.toLowerCase())),
           ];
         }
-        nextTargets[group.key] = options;
+        nextTargets[group.key] = addDesktopPdfTargets(group, options);
       }
       if (!active || effectGroupsSignature !== groupsSignatureRef.current) return;
 
@@ -965,64 +1662,141 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [groupsSignature, batchTargets]);
+  }, [groupsSignature, batchTargets, pdfDocumentConversionAvailable]);
 
   const completedItems = useMemo(
     () => queue.filter((item) => (item.results?.length ?? 0) > 0),
     [queue],
   );
-  const totalSourceBytes = queue.reduce((sum, item) => sum + item.file.size, 0);
-  const totalOutputBytes = queue.reduce(
-    (sum, item) =>
-      sum +
-      (item.results ?? []).reduce((fileSum, output) => fileSum + output.result.outputBytes, 0),
-    0,
+  const totalSourceBytes = useMemo(
+    () => queue.reduce((sum, item) => sum + item.file.size, 0),
+    [queue],
   );
-  const totalOutputCount = queue.reduce((sum, item) => sum + (item.results?.length ?? 0), 0);
-  const convertibleSelectedCount = groups.reduce((sum, group) => {
-    if (group.support !== "browser" || !(targetsByGroup[group.key]?.length ?? 0)) return sum;
-    return (
-      sum +
-      group.items.filter(
-        (item) =>
-          item.selected &&
-          resolveOutputTargets(selectedTargets[group.key] ?? [], item.targetOverride).length > 0,
-      ).length
-    );
-  }, 0);
-  const convertibleOutputCount = groups.reduce((sum, group) => {
-    if (group.support !== "browser" || !(targetsByGroup[group.key]?.length ?? 0)) return sum;
-    return (
-      sum +
-      group.items
-        .filter((item) => item.selected)
-        .reduce(
-          (fileSum, item) =>
-            fileSum +
-            resolveOutputTargets(selectedTargets[group.key] ?? [], item.targetOverride).length,
-          0,
-        )
-    );
-  }, 0);
+  const totalOutputBytes = useMemo(
+    () =>
+      queue.reduce(
+        (sum, item) =>
+          sum +
+          (item.results ?? []).reduce((fileSum, output) => fileSum + output.result.outputBytes, 0),
+        0,
+      ),
+    [queue],
+  );
+  const totalOutputCount = useMemo(
+    () => queue.reduce((sum, item) => sum + (item.results?.length ?? 0), 0),
+    [queue],
+  );
+  const convertibleSelectedCount = useMemo(
+    () =>
+      groups.reduce((sum, group) => {
+        if (group.support !== "browser" || !(targetsByGroup[group.key]?.length ?? 0)) return sum;
+        return (
+          sum +
+          group.items.filter(
+            (item) =>
+              item.selected &&
+              resolveOutputTargets(selectedTargets[group.key] ?? [], item.targetOverride).length >
+                0,
+          ).length
+        );
+      }, 0),
+    [groups, targetsByGroup, selectedTargets],
+  );
+  const convertibleOutputCount = useMemo(
+    () =>
+      groups.reduce((sum, group) => {
+        if (group.support !== "browser" || !(targetsByGroup[group.key]?.length ?? 0)) return sum;
+        return (
+          sum +
+          group.items
+            .filter((item) => item.selected)
+            .reduce(
+              (fileSum, item) =>
+                fileSum +
+                resolveOutputTargets(selectedTargets[group.key] ?? [], item.targetOverride).length,
+              0,
+            )
+        );
+      }, 0),
+    [groups, targetsByGroup, selectedTargets],
+  );
+
+  async function ensureDesktopSource(item: QueueItem): Promise<string> {
+    const desktop = window.anytoanyDesktop;
+    if (!desktop)
+      throw new Error("Native desktop processing is not available in this app session.");
+    if (item.desktopSourceId) return item.desktopSourceId;
+    const latest = queueRef.current.find((entry) => entry.id === item.id);
+    if (latest?.desktopSourceId) return latest.desktopSourceId;
+    const pending = pendingDesktopRegistrationsRef.current.get(item.id);
+    if (pending) return pending;
+    const registration = desktop
+      .registerFile(item.file)
+      .then(async (registered) => {
+        const current = queueRef.current.find((entry) => entry.id === item.id);
+        if (!mountedRef.current || !current) {
+          await desktop.unregisterFile(registered.sourceId).catch(() => undefined);
+          throw new Error(
+            "This file was removed from the queue before native processing could start.",
+          );
+        }
+        if (current.desktopSourceId) {
+          await desktop.unregisterFile(registered.sourceId).catch(() => undefined);
+          return current.desktopSourceId;
+        }
+        setQueue((entries) =>
+          entries.map((entry) =>
+            entry.id === item.id ? { ...entry, desktopSourceId: registered.sourceId } : entry,
+          ),
+        );
+        return registered.sourceId;
+      })
+      .finally(() => {
+        pendingDesktopRegistrationsRef.current.delete(item.id);
+      });
+    pendingDesktopRegistrationsRef.current.set(item.id, registration);
+    return registration;
+  }
 
   function addFiles(fileList: FileList | File[]): void {
-    if (busy || packing) {
+    if (busyRef.current || busy || packing) {
       setNotice("Finish the current batch action before adding more files.");
       return;
     }
-    const incoming = Array.from(fileList);
-    if (!incoming.length) return;
-    const known = new Set(queue.map((item) => makeFileKey(item.file)));
+    if (!fileList.length) return;
+    const currentQueue = queueRef.current;
+    const currentFileCount = currentQueue.length;
+    const currentBytes = currentQueue.reduce((sum, item) => sum + item.file.size, 0);
     const additions: QueueItem[] = [];
     let rejected = 0;
-    let bytes = totalSourceBytes;
-    for (const file of incoming) {
-      if (known.has(makeFileKey(file))) continue;
+    let bytes = currentBytes;
+    const desktop = window.anytoanyDesktop?.isDesktop === true;
+    for (let index = 0; index < fileList.length; index += 1) {
       if (
-        queue.length + additions.length >= MAX_FILES ||
-        file.size > MAX_FILE_BYTES ||
-        bytes + file.size > MAX_SOURCE_BYTES
+        currentFileCount + additions.length >=
+        (desktop ? MAX_DESKTOP_BATCH_FILES : MAX_BROWSER_BATCH_FILES)
       ) {
+        rejected += fileList.length - index;
+        break;
+      }
+      const file = fileList[index];
+      if (!file) continue;
+      const allowed = desktop
+        ? isDesktopBatchFileAllowed(
+            currentFileCount,
+            currentBytes,
+            additions.length,
+            bytes - currentBytes,
+            file.size,
+          )
+        : isBrowserBatchFileAllowed(
+            currentFileCount,
+            currentBytes,
+            additions.length,
+            bytes - currentBytes,
+            file.size,
+          );
+      if (!allowed) {
         rejected += 1;
         continue;
       }
@@ -1038,27 +1812,34 @@ export default function App() {
         status: "ready",
       });
       bytes += file.size;
-      known.add(makeFileKey(file));
     }
-    if (additions.length) setQueue((current) => [...current, ...additions]);
+    if (additions.length) {
+      const nextQueue = [...currentQueue, ...additions];
+      setQueue(nextQueue);
+      setQueueStructureVersion((current) => current + 1);
+    }
+    const limitMessage = desktop
+      ? `The desktop queue supports up to ${MAX_DESKTOP_BATCH_FILES.toLocaleString()} files. Some files exceeded the safe numeric size range.`
+      : `Browser queue limits: ${MAX_BROWSER_BATCH_FILES.toLocaleString()} files, ${formatBytes(MAX_BROWSER_BATCH_SOURCE_BYTES)} total and ${formatBytes(MAX_BROWSER_BATCH_FILE_BYTES)} per file.`;
     setNotice(
       additions.length
-        ? `${additions.length} file${additions.length === 1 ? "" : "s"} added and grouped by conversion capability.${rejected ? ` ${rejected} skipped by browser limits.` : " Choose an output for each group."}`
+        ? `${additions.length} file${additions.length === 1 ? "" : "s"} added and grouped by conversion capability.${desktop ? " Desktop media and PDF-to-Word conversions use native engines when available." : ""}${rejected ? ` ${rejected} skipped by ${desktop ? "desktop" : "browser"} limits.` : " Choose an output for each group."}`
         : rejected
-          ? "Browser queue limits: 50 files, 100 MB total and 75 MB per file."
-          : "Those files are already in the workspace.",
+          ? limitMessage
+          : "No files were accepted. Check the file queue limits.",
     );
   }
 
   function removeFile(id: string): void {
     const removed = queue.find((item) => item.id === id);
     if (removed) itemRevisionRef.current.set(id, (itemRevisionRef.current.get(id) ?? 0) + 1);
-    const releasedBytes = (removed?.results ?? []).reduce(
-      (sum, output) => sum + output.result.outputBytes,
-      0,
-    );
-    retainedOutputBytesRef.current = Math.max(0, retainedOutputBytesRef.current - releasedBytes);
-    setQueue((current) => current.filter((item) => item.id !== id));
+    if (removed?.desktopSourceId && window.anytoanyDesktop) {
+      void window.anytoanyDesktop.unregisterFile(removed.desktopSourceId).catch(() => undefined);
+    }
+    void deleteStoredOutputs(storedOutputKeys(removed?.results ?? [])).catch(() => undefined);
+    const nextQueue = queueRef.current.filter((item) => item.id !== id);
+    setQueue(nextQueue);
+    setQueueStructureVersion((current) => current + 1);
     if (
       removed &&
       queue.filter(
@@ -1095,6 +1876,12 @@ export default function App() {
     autoConvertTimersRef.current.clear();
     for (const timer of groupAutoConvertTimersRef.current.values()) window.clearTimeout(timer);
     groupAutoConvertTimersRef.current.clear();
+    if (window.anytoanyDesktop) {
+      for (const item of queueRef.current) {
+        if (item.desktopSourceId)
+          void window.anytoanyDesktop.unregisterFile(item.desktopSourceId).catch(() => undefined);
+      }
+    }
     setQueue([]);
     setDirtyGroupKeys(new Set());
     setTargetsByGroup({});
@@ -1104,7 +1891,10 @@ export default function App() {
     setOpenFileTargets(null);
     setShowAllFileTargets({});
     setFileFormatSearch({});
-    retainedOutputBytesRef.current = 0;
+    void clearStoredOutputsForSession(RESULT_SESSION_ID).catch(() => undefined);
+    setQueueStructureVersion((current) => current + 1);
+    setFilePageByGroup({});
+    setGroupPage(0);
     setImageCodecError("");
     setNotice("Workspace cleared. Source files and converted results were released from the page.");
   }
@@ -1113,9 +1903,8 @@ export default function App() {
     const item = queue.find((entry) => entry.id === itemId);
     const removed = item?.results?.find((output) => output.targetId === targetId);
     if (!item || !removed || item.status === "converting" || busy || packing) return;
-    retainedOutputBytesRef.current = Math.max(
-      0,
-      retainedOutputBytesRef.current - removed.result.outputBytes,
+    void deleteStoredOutputs(removed.result.storageKey ? [removed.result.storageKey] : []).catch(
+      () => undefined,
     );
     setQueue((current) =>
       current.map((entry) => {
@@ -1239,121 +2028,325 @@ export default function App() {
         (onlyItemId ? item.id === onlyItemId : onlySelected ? item.selected : true) &&
         getItemTargets(item).length > 0,
     );
+    const expectedGroupRevision = revision ?? groupRevisionRef.current.get(group.key) ?? 0;
+    const startingItemRevisions = new Map(
+      items.map((item) => [item.id, itemRevisionRef.current.get(item.id) ?? 0]),
+    );
     const totalTasks = items.reduce((sum, item) => sum + getItemTargets(item).length, 0);
+    const pendingUpdates = new Map<string, QueueItem>();
+    const createdStorageKeys = new Map<string, Set<string>>();
+    const obsoleteStorageKeys = new Map<string, Set<string>>();
+    const allCreatedStorageKeys = new Set<string>();
     let completedTasks = 0;
     let succeeded = 0;
+    let processedItems = 0;
+    const processedItemIds = new Set<string>();
+    let lastProgressUpdate = 0;
+    const flushUpdates = () => {
+      if (!pendingUpdates.size) return;
+      const updates = new Map(pendingUpdates);
+      pendingUpdates.clear();
+      setQueue((current) => current.map((entry) => updates.get(entry.id) ?? entry));
+    };
+    const updateItem = (item: QueueItem, patch: Partial<QueueItem>) => {
+      const current = pendingUpdates.get(item.id) ?? item;
+      pendingUpdates.set(item.id, { ...current, ...patch });
+    };
+    const discardItemResults = (itemId: string) => {
+      pendingUpdates.delete(itemId);
+      const keys = [...(createdStorageKeys.get(itemId) ?? [])];
+      succeeded = Math.max(0, succeeded - keys.length);
+      createdStorageKeys.delete(itemId);
+      obsoleteStorageKeys.delete(itemId);
+      for (const key of keys) allCreatedStorageKeys.delete(key);
+      if (keys.length) void deleteStoredOutputs(keys).catch(() => undefined);
+    };
+    const discardGroupResults = () => {
+      pendingUpdates.clear();
+      const keys = new Set(allCreatedStorageKeys);
+      for (const obsolete of obsoleteStorageKeys.values()) {
+        for (const key of obsolete) keys.add(key);
+      }
+      succeeded = Math.max(0, succeeded - allCreatedStorageKeys.size);
+      allCreatedStorageKeys.clear();
+      createdStorageKeys.clear();
+      obsoleteStorageKeys.clear();
+      if (keys.size) void deleteStoredOutputs([...keys]).catch(() => undefined);
+    };
+    const updateProgress = (label: string) => {
+      if (background) return;
+      const now = Date.now();
+      if (
+        completedTasks !== 1 &&
+        completedTasks !== totalTasks &&
+        now - lastProgressUpdate < PROGRESS_UPDATE_INTERVAL
+      )
+        return;
+      lastProgressUpdate = now;
+      setProgress({ label, current: completedTasks, total: totalTasks });
+    };
+
     for (const item of items) {
-      if (revision !== undefined && (groupRevisionRef.current.get(group.key) ?? 0) !== revision)
+      if (cancelRef.current) break;
+      if ((groupRevisionRef.current.get(group.key) ?? 0) !== expectedGroupRevision) {
+        discardGroupResults();
         return succeeded;
-      const liveItem = groupsRef.current
-        .find((entry) => entry.key === group.key)
-        ?.items.find((entry) => entry.id === item.id);
-      if (background && !liveItem?.selected) continue;
-      const activeItem = liveItem ?? item;
-      const itemRevision = itemRevisionRef.current.get(item.id) ?? 0;
-      const itemTargetIds = getItemTargets(activeItem);
+      }
+      if (background && !item.selected) {
+        processedItemIds.add(item.id);
+        continue;
+      }
+      const itemRevision = startingItemRevisions.get(item.id) ?? 0;
+      if ((itemRevisionRef.current.get(item.id) ?? 0) !== itemRevision) {
+        discardItemResults(item.id);
+        processedItemIds.add(item.id);
+        continue;
+      }
+      const itemTargetIds = getItemTargets(item);
       if (!itemTargetIds.length) continue;
-      setQueue((current) =>
-        current.map((entry) =>
-          entry.id === item.id ? { ...entry, status: "converting", error: undefined } : entry,
-        ),
-      );
+      let workingResults = [...(item.results ?? [])];
       let itemError = "";
       let itemWasChanged = false;
+      updateItem(item, { status: "converting", error: undefined, results: workingResults });
+      if (processedItems === 0) flushUpdates();
+
       for (const targetId of itemTargetIds) {
-        if (cancelRef.current) break;
-        if (revision !== undefined && (groupRevisionRef.current.get(group.key) ?? 0) !== revision)
+        if ((groupRevisionRef.current.get(group.key) ?? 0) !== expectedGroupRevision) {
+          discardGroupResults();
           return succeeded;
+        }
         if ((itemRevisionRef.current.get(item.id) ?? 0) !== itemRevision) {
+          discardItemResults(item.id);
           itemWasChanged = true;
           break;
         }
         const target = availableTargets.find((entry) => entry.id === targetId);
         if (!target) continue;
         completedTasks += 1;
-        if (!background)
-          setProgress({
-            label: `${item.file.name} → ${target.extension.toUpperCase()}`,
-            current: completedTasks,
-            total: totalTasks,
-          });
+        updateProgress(`${item.file.name} → ${target.extension.toUpperCase()}`);
         try {
           const signature = optionsSignature(target, activeOptions);
-          const output =
-            target.engine === "media"
-              ? await convertMediaInBrowser(item.file, target, activeOptions, (current, total) => {
-                  if (!background)
-                    setProgress({
-                      label: `${item.file.name} · ${Math.floor(current)}s / ${Math.ceil(total)}s`,
-                      current: completedTasks,
-                      total: totalTasks,
-                    });
-                })
-              : await convertInBrowser(item.file, target.id, activeOptions);
-          if (revision !== undefined && (groupRevisionRef.current.get(group.key) ?? 0) !== revision)
+          const desktop = window.anytoanyDesktop;
+          const useNativeMedia = Boolean(desktop?.isDesktop && target.engine === "media");
+          const useNativeDocument = Boolean(desktop?.isDesktop && target.engine === "document");
+          const useNativeOcrDocument = Boolean(
+            desktop?.isDesktop && target.engine === "ocr-document",
+          );
+          if (
+            desktop?.isDesktop &&
+            item.file.size > MAX_BROWSER_BATCH_FILE_BYTES &&
+            !useNativeMedia &&
+            !useNativeDocument
+          ) {
+            if (useNativeOcrDocument) {
+              throw new Error(
+                "Scanned PDF → OCR Word is limited to 75 MiB. For larger PDFs, use PDF → DOCX only when the document contains selectable text; scanned pages otherwise remain page images.",
+              );
+            }
+            throw new Error(
+              "This file is queued safely, but its selected conversion route uses the browser engine and cannot process files above the browser size limit. Choose a supported native desktop output.",
+            );
+          }
+          let storedResult: StoredConversionResult;
+          if ((useNativeMedia || useNativeDocument || useNativeOcrDocument) && desktop) {
+            const sourceId = await ensureDesktopSource(item);
+            const jobId = crypto.randomUUID();
+            activeNativeJobIdRef.current = jobId;
+            const stopListening = desktop.onMediaProgress((nativeProgress) => {
+              if (nativeProgress.jobId !== jobId || background) return;
+              const percent = Math.max(0, Math.min(100, nativeProgress.percent));
+              const elapsedLabel =
+                typeof nativeProgress.elapsedSeconds === "number"
+                  ? ` · ${Math.floor(nativeProgress.elapsedSeconds / 60)}:${String(
+                      nativeProgress.elapsedSeconds % 60,
+                    ).padStart(2, "0")}`
+                  : "";
+              const progressDetail =
+                useNativeDocument || useNativeOcrDocument
+                  ? `${nativeProgress.phase?.replaceAll("-", " ") || "Preparing Word document"}${elapsedLabel}`
+                  : `${Math.floor(nativeProgress.currentSeconds)}s / ${Math.ceil(nativeProgress.durationSeconds)}s`;
+              setProgress({
+                label: `${item.file.name} · ${progressDetail} · ${Math.round(percent)}%`,
+                current: completedTasks,
+                total: totalTasks,
+              });
+            });
+            try {
+              let nativeOutput: Awaited<ReturnType<typeof desktop.convertMedia>>;
+              if (useNativeMedia) {
+                nativeOutput = await desktop.convertMedia({
+                  jobId,
+                  sourceId,
+                  targetId: target.id,
+                  options: {
+                    quality: activeOptions.quality,
+                    width: activeOptions.width,
+                    height: activeOptions.height,
+                    metadata: activeOptions.metadata,
+                  },
+                });
+              } else if (useNativeOcrDocument) {
+                if (!background) {
+                  setProgress({
+                    label: `${item.file.name} · OCR scanning PDF pages`,
+                    current: completedTasks,
+                    total: totalTasks,
+                  });
+                }
+                activeOcrConversionRef.current = true;
+                let recognizedText: string;
+                try {
+                  const ocrResult = await convertInBrowser(item.file, "pdf-ocr-txt", activeOptions);
+                  recognizedText = await ocrResult.blob.text();
+                } finally {
+                  activeOcrConversionRef.current = false;
+                }
+                if (cancelRef.current) throw new Error("Conversion cancelled.");
+                nativeOutput = await desktop.convertPdfOcrDocument({
+                  jobId,
+                  sourceId,
+                  text: recognizedText,
+                });
+              } else {
+                nativeOutput = await desktop.convertPdfDocument({
+                  jobId,
+                  sourceId,
+                  targetId: target.id as "pdf-docx" | "pdf-doc",
+                });
+              }
+              storedResult = {
+                fileName: nativeOutput.fileName,
+                mimeType: nativeOutput.mimeType,
+                sourceBytes: nativeOutput.sourceBytes,
+                outputBytes: nativeOutput.outputBytes,
+                desktopOutputId: nativeOutput.outputId,
+                previewDataUrl: nativeOutput.previewDataUrl,
+                outputDirectoryLabel: nativeOutput.outputDirectoryLabel,
+              };
+            } finally {
+              stopListening();
+              if (activeNativeJobIdRef.current === jobId) activeNativeJobIdRef.current = null;
+            }
+          } else {
+            const output =
+              target.engine === "media"
+                ? await convertMediaInBrowser(
+                    item.file,
+                    target,
+                    activeOptions,
+                    (current, total) => {
+                      const now = Date.now();
+                      if (!background && now - lastProgressUpdate >= PROGRESS_UPDATE_INTERVAL) {
+                        lastProgressUpdate = now;
+                        setProgress({
+                          label: `${item.file.name} · ${Math.floor(current)}s / ${Math.ceil(total)}s`,
+                          current: completedTasks,
+                          total: totalTasks,
+                        });
+                      }
+                    },
+                  )
+                : await convertInBrowser(item.file, target.id, activeOptions);
+            const storageKey = makeOutputStorageKey(item.id, target.id);
+            await writeStoredOutput(storageKey, output.blob);
+            const itemStorageKeys = createdStorageKeys.get(item.id) ?? new Set<string>();
+            itemStorageKeys.add(storageKey);
+            createdStorageKeys.set(item.id, itemStorageKeys);
+            allCreatedStorageKeys.add(storageKey);
+            storedResult = {
+              fileName: output.fileName,
+              mimeType: output.mimeType,
+              sourceBytes: output.sourceBytes,
+              outputBytes: output.outputBytes,
+              storageKey,
+            };
+          }
+          if ((groupRevisionRef.current.get(group.key) ?? 0) !== expectedGroupRevision) {
+            discardGroupResults();
             return succeeded;
+          }
           if ((itemRevisionRef.current.get(item.id) ?? 0) !== itemRevision) {
+            discardItemResults(item.id);
             itemWasChanged = true;
             break;
           }
-          const currentItem = groupsRef.current
-            .find((entry) => entry.key === group.key)
-            ?.items.find((entry) => entry.id === item.id);
-          const previousBytes =
-            (currentItem?.results ?? activeItem.results ?? []).find(
-              (entry) => entry.targetId === target.id,
-            )?.result.outputBytes ?? 0;
-          const nextTotal = retainedOutputBytesRef.current - previousBytes + output.outputBytes;
-          if (nextTotal > MAX_RESULT_BYTES) {
-            throw new Error(
-              "The browser's 250 MB result-memory limit has been reached. Download results and clear the workspace before continuing.",
-            );
+          const previousOutput = workingResults.find((entry) => entry.targetId === target.id);
+          if (previousOutput) {
+            const obsoleteKeys = obsoleteStorageKeys.get(item.id) ?? new Set<string>();
+            if (previousOutput.result.storageKey)
+              obsoleteKeys.add(previousOutput.result.storageKey);
+            obsoleteStorageKeys.set(item.id, obsoleteKeys);
           }
-          retainedOutputBytesRef.current = nextTotal;
-          setQueue((current) =>
-            current.map((entry) => {
-              if (entry.id !== item.id) return entry;
-              const previousResults = entry.results ?? [];
-              const nextResults = previousResults.filter((saved) => saved.targetId !== target.id);
-              nextResults.push({
-                targetId: target.id,
-                targetLabel: target.label,
-                signature,
-                result: output,
-              });
-              return {
-                ...entry,
-                status: "converting",
-                results: nextResults,
-                error: itemError || undefined,
-              };
-            }),
-          );
+          workingResults = workingResults.filter((entry) => entry.targetId !== target.id);
+          workingResults.push({
+            targetId: target.id,
+            targetLabel: target.label,
+            signature,
+            result: storedResult,
+          });
+          updateItem(item, { status: "converting", results: workingResults, error: undefined });
           succeeded += 1;
         } catch (error) {
-          if (revision !== undefined && (groupRevisionRef.current.get(group.key) ?? 0) !== revision)
+          if ((groupRevisionRef.current.get(group.key) ?? 0) !== expectedGroupRevision) {
+            discardGroupResults();
             return succeeded;
+          }
           if ((itemRevisionRef.current.get(item.id) ?? 0) !== itemRevision) {
+            discardItemResults(item.id);
             itemWasChanged = true;
+            break;
+          }
+          const errorCode =
+            error && typeof error === "object" && "code" in error
+              ? String((error as { code?: unknown }).code ?? "")
+              : "";
+          if (errorCode === "CANCELLED") {
+            cancelRef.current = true;
+            itemError = "";
             break;
           }
           itemError = error instanceof Error ? error.message : String(error);
+          const storageFailure =
+            (error instanceof DOMException &&
+              ["QuotaExceededError", "UnknownError", "InvalidStateError", "AbortError"].includes(
+                error.name,
+              )) ||
+            /storage|indexeddb|database transaction|quota/i.test(itemError);
+          if (storageFailure) {
+            cancelRef.current = true;
+            break;
+          }
         }
+        if (pendingUpdates.size >= QUEUE_UPDATE_INTERVAL) flushUpdates();
       }
-      if (itemWasChanged || (itemRevisionRef.current.get(item.id) ?? 0) !== itemRevision) continue;
-      setQueue((current) =>
-        current.map((entry) => {
-          if (entry.id !== item.id) return entry;
-          const hasResults = (entry.results?.length ?? 0) > 0;
-          return {
-            ...entry,
-            status: itemError ? "error" : hasResults ? "done" : "ready",
-            error: itemError || undefined,
-          };
-        }),
-      );
+
+      if (!itemWasChanged && (itemRevisionRef.current.get(item.id) ?? 0) === itemRevision) {
+        updateItem(item, {
+          status: itemError ? "error" : workingResults.length ? "done" : "ready",
+          results: workingResults,
+          error: itemError || undefined,
+        });
+        const obsoleteKeys = [...(obsoleteStorageKeys.get(item.id) ?? [])];
+        obsoleteStorageKeys.delete(item.id);
+        if (obsoleteKeys.length) void deleteStoredOutputs(obsoleteKeys).catch(() => undefined);
+      }
+      processedItems += 1;
+      processedItemIds.add(item.id);
+      if (processedItems % QUEUE_UPDATE_INTERVAL === 0 || cancelRef.current) flushUpdates();
       if (cancelRef.current) break;
     }
+    if (cancelRef.current && processedItemIds.size < items.length) {
+      const pendingIds = new Set(
+        items.filter((item) => !processedItemIds.has(item.id)).map((item) => item.id),
+      );
+      setQueue((current) =>
+        current.map((entry) => {
+          if (!pendingIds.has(entry.id) || entry.status !== "converting") return entry;
+          return { ...entry, status: entry.results?.length ? "done" : "ready" };
+        }),
+      );
+    }
+    flushUpdates();
     return succeeded;
   }
 
@@ -1364,15 +2357,37 @@ export default function App() {
     revision?: number,
   ): Promise<void> {
     const groupTargetIds = groupTargetOverride ?? selectedTargets[group.key] ?? [];
-    const selectedCount = group.items.filter(
+    const selectedItems = group.items.filter(
       (item) =>
         item.selected && resolveOutputTargets(groupTargetIds, item.targetOverride).length > 0,
-    ).length;
+    );
+    const selectedCount = selectedItems.length;
+    const taskCount = selectedItems.reduce(
+      (total, item) => total + resolveOutputTargets(groupTargetIds, item.targetOverride).length,
+      0,
+    );
     if (busyRef.current || packing || selectedCount === 0 || group.support !== "browser") return;
+    if (taskCount > MAX_BROWSER_BATCH_OUTPUTS) {
+      setQueue((current) =>
+        current.map((item) => {
+          if (
+            fileGroupKey(item.family, item.support, item.inputFormatId) !== group.key ||
+            item.status !== "converting"
+          )
+            return item;
+          return { ...item, status: item.results?.length ? "done" : "ready" };
+        }),
+      );
+      setNotice(
+        `This group contains ${taskCount.toLocaleString()} output jobs. The safe batch limit is ${MAX_BROWSER_BATCH_OUTPUTS.toLocaleString()}; reduce the number of selected output formats.`,
+      );
+      return;
+    }
     cancelScheduledGroupConversions([group.key]);
     cancelRef.current = false;
     busyRef.current = true;
-    if (!background) setBusy(true);
+    setBusy(true);
+    await requestPersistentResultStorage();
     try {
       const count = await convertGroup(
         group,
@@ -1417,10 +2432,8 @@ export default function App() {
       }
     } finally {
       busyRef.current = false;
-      if (!background) {
-        setBusy(false);
-        setProgress(null);
-      }
+      setBusy(false);
+      setProgress(null);
     }
   }
 
@@ -1434,13 +2447,11 @@ export default function App() {
       return;
     cancelRef.current = false;
     busyRef.current = true;
+    setBusy(true);
+    await requestPersistentResultStorage();
     const itemRevision = itemRevisionRef.current.get(item.id) ?? 0;
-    const conversionGroup = {
-      ...group,
-      items: group.items.map((entry) => (entry.id === item.id ? { ...entry, results: [] } : entry)),
-    };
     try {
-      await convertGroup(conversionGroup, true, item.id, itemTargets, undefined, true, revision);
+      await convertGroup(group, true, item.id, itemTargets, undefined, true, revision);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if ((itemRevisionRef.current.get(item.id) ?? 0) === itemRevision) {
@@ -1452,6 +2463,7 @@ export default function App() {
       }
     } finally {
       busyRef.current = false;
+      setBusy(false);
     }
   }
 
@@ -1460,10 +2472,10 @@ export default function App() {
     const invalidDimension = [width, height].some(
       (value) =>
         value.trim() &&
-        (!Number.isInteger(Number(value)) || Number(value) < 1 || Number(value) > 100_000),
+        (!Number.isInteger(Number(value)) || Number(value) < 1 || Number(value) > 16_384),
     );
     if (invalidDimension) {
-      setNotice("Enter valid maximum dimensions between 1 and 100,000 pixels.");
+      setNotice("Enter valid maximum dimensions between 1 and 16,384 pixels.");
       return;
     }
     const convertible = groups.filter(
@@ -1480,21 +2492,27 @@ export default function App() {
       setNotice("Select files in a browser-supported group and choose an output format.");
       return;
     }
-    cancelScheduledGroupConversions(convertible.map((group) => group.key));
-    cancelRef.current = false;
-    retainedOutputBytesRef.current = queue.reduce(
-      (sum, item) =>
-        sum +
-        (item.results ?? []).reduce((fileSum, output) => fileSum + output.result.outputBytes, 0),
-      0,
-    );
-    busyRef.current = true;
-    setBusy(true);
     let total = 0;
     for (const group of convertible) {
-      for (const item of group.items.filter((entry) => entry.selected))
-        total += resolveOutputTargets(selectedTargets[group.key] ?? [], item.targetOverride).length;
+      for (const item of group.items) {
+        if (item.selected)
+          total += resolveOutputTargets(
+            selectedTargets[group.key] ?? [],
+            item.targetOverride,
+          ).length;
+      }
     }
+    if (total > MAX_BROWSER_BATCH_OUTPUTS) {
+      setNotice(
+        `This batch contains ${total.toLocaleString()} output jobs. The safe batch limit is ${MAX_BROWSER_BATCH_OUTPUTS.toLocaleString()}; reduce the number of selected output formats.`,
+      );
+      return;
+    }
+    cancelScheduledGroupConversions(convertible.map((group) => group.key));
+    cancelRef.current = false;
+    busyRef.current = true;
+    setBusy(true);
+    await requestPersistentResultStorage();
     let success = 0;
     try {
       for (const group of convertible) {
@@ -1521,6 +2539,17 @@ export default function App() {
     }
   }
 
+  async function openConvertedOutput(result: StoredConversionResult): Promise<void> {
+    if (result.desktopOutputId && window.anytoanyDesktop) {
+      await window.anytoanyDesktop.revealOutput(result.desktopOutputId);
+      setNotice(`Opened the output location for ${result.fileName}.`);
+      return;
+    }
+    const blob = await resolveOutputBlob(result);
+    downloadBlob(blob, result.fileName);
+    setNotice(`Download started: ${result.fileName}`);
+  }
+
   async function downloadItemOutputs(item: QueueItem): Promise<void> {
     const outputs = item.results ?? [];
     const groupKey = fileGroupKey(item.family, item.support, item.inputFormatId);
@@ -1532,43 +2561,76 @@ export default function App() {
       dirtyGroupKeys.has(groupKey)
     )
       return;
-    if (outputs.length === 1 && outputs[0]) {
-      downloadBlob(outputs[0].result.blob, outputs[0].result.fileName);
-      setNotice(`Download started: ${outputs[0].result.fileName}`);
-      return;
-    }
-
-    setPacking(true);
-    setNotice(`Preparing ${outputs.length} outputs for ${item.file.name}.`);
-    const usedNames = new Set<string>();
-    const entries = outputs.map(({ result }) => {
-      const originalName = result.fileName;
-      const dot = originalName.lastIndexOf(".");
-      const stem = dot > 0 ? originalName.slice(0, dot) : originalName;
-      const extension = dot > 0 ? originalName.slice(dot) : "";
-      let name = originalName;
-      let suffix = 2;
-      while (usedNames.has(name.toLowerCase())) {
-        name = `${stem} (${suffix++})${extension}`;
-      }
-      usedNames.add(name.toLowerCase());
-      return { name, blob: result.blob };
-    });
-    const archiveStem =
-      item.file.name
-        .replace(/\.[^.]+$/, "")
-        .replace(/[<>:"/\\|?*]/g, "_")
-        .split("")
-        .filter((character) => {
-          const code = character.charCodeAt(0);
-          return code > 31 && code !== 127;
-        })
-        .join("") || "file";
-
     try {
-      const archive = await createZipInWorker(entries);
-      downloadBlob(archive, `${archiveStem}-outputs-${Date.now()}.zip`);
-      setNotice(`ZIP download started with all ${outputs.length} outputs for ${item.file.name}.`);
+      if (outputs.length === 1 && outputs[0]) {
+        await openConvertedOutput(outputs[0].result);
+        return;
+      }
+      const nativeOutputs = outputs.filter((entry) => entry.result.desktopOutputId);
+      const browserOutputs = outputs.filter((entry) => entry.result.storageKey);
+      if (nativeOutputs.length && window.anytoanyDesktop) {
+        await window.anytoanyDesktop.revealOutputFolder();
+        if (!browserOutputs.length) {
+          setNotice(
+            `All ${nativeOutputs.length.toLocaleString()} native outputs are saved in Downloads\\AnyToAny. The folder is open.`,
+          );
+          return;
+        }
+      }
+      if (!browserOutputs.length) {
+        setNotice("No browser-stored outputs are available to package.");
+        return;
+      }
+      setPacking(true);
+      setNotice(`Preparing ${outputs.length.toLocaleString()} outputs for ${item.file.name}.`);
+      const usedNames = new Set<string>();
+      const entries = browserOutputs.map(({ result }) => {
+        const originalName = result.fileName;
+        const dot = originalName.lastIndexOf(".");
+        const stem = dot > 0 ? originalName.slice(0, dot) : originalName;
+        const extension = dot > 0 ? originalName.slice(dot) : "";
+        let name = originalName;
+        let suffix = 2;
+        while (usedNames.has(name.toLowerCase())) name = `${stem} (${suffix++})${extension}`;
+        usedNames.add(name.toLowerCase());
+        return { name, storageKey: result.storageKey as string, size: result.outputBytes };
+      });
+      const archiveStem =
+        item.file.name
+          .replace(/\.[^.]+$/, "")
+          .replace(/[<>:"/\\|?*]/g, "_")
+          .split("")
+          .filter((character) => {
+            const code = character.charCodeAt(0);
+            return code > 31 && code !== 127;
+          })
+          .join("") || "file";
+      const picker = (
+        window as Window & {
+          showSaveFilePicker?: (options?: {
+            suggestedName?: string;
+            types?: Array<{ description: string; accept: Record<string, string[]> }>;
+          }) => Promise<FileSystemFileHandle>;
+        }
+      ).showSaveFilePicker;
+      const fileHandlePromise = picker?.call(window, {
+        suggestedName: `${archiveStem}-outputs-${Date.now()}.zip`,
+        types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }],
+      });
+      const fileHandle = fileHandlePromise ? await fileHandlePromise : undefined;
+      const archive = await createZipInWorker(entries, fileHandle, (completed, total) => {
+        setProgress({
+          label: `Packaging outputs · ${completed.toLocaleString()} / ${total.toLocaleString()}`,
+          current: completed,
+          total,
+        });
+      });
+      if (archive.blob) downloadBlob(archive.blob, `${archiveStem}-outputs-${Date.now()}.zip`);
+      setNotice(
+        archive.saved
+          ? `ZIP archive saved with ${browserOutputs.length.toLocaleString()} browser outputs for ${item.file.name}.${nativeOutputs.length ? ` ${nativeOutputs.length} native outputs are in Downloads\\AnyToAny.` : ""}`
+          : `ZIP download started with ${browserOutputs.length.toLocaleString()} browser outputs for ${item.file.name}.${nativeOutputs.length ? ` ${nativeOutputs.length} native outputs are in Downloads\\AnyToAny.` : ""}`,
+      );
     } catch (error) {
       setNotice(
         error instanceof Error ? error.message : `Could not package outputs for ${item.file.name}.`,
@@ -1593,40 +2655,185 @@ export default function App() {
       return;
     }
     if (!results.length || hasActiveConversion || busy || packing) return;
-    const single = results[0];
-    if (results.length === 1 && single) {
-      downloadBlob(single.result.blob, single.result.fileName);
-      setNotice(`Download started: ${single.result.fileName}`);
-      return;
-    }
-    setPacking(true);
-    setNotice(
-      "Preparing a ZIP of converted files in a background worker. This page remains responsive.",
-    );
-    const usedNames = new Set<string>();
-    const entries = results.map(({ file, result }) => {
-      const originalPath = file.webkitRelativePath
-        ? file.webkitRelativePath.replace(/[^/]+$/, result.fileName)
-        : result.fileName;
-      let name = originalPath;
-      let suffix = 2;
-      while (usedNames.has(name.toLowerCase())) {
-        const dot = originalPath.lastIndexOf(".");
-        const stem = dot > -1 ? originalPath.slice(0, dot) : originalPath;
-        const extension = dot > -1 ? originalPath.slice(dot) : "";
-        name = `${stem} (${suffix++})${extension}`;
-      }
-      usedNames.add(name.toLowerCase());
-      return { name, blob: result.blob };
-    });
     try {
-      const archive = await createZipInWorker(entries);
-      downloadBlob(archive, `anytoany-results-${Date.now()}.zip`);
-      setNotice(`ZIP download started with ${results.length} converted outputs.`);
+      const single = results[0];
+      if (results.length === 1 && single) {
+        await openConvertedOutput(single.result);
+        return;
+      }
+      const nativeResults = results.filter(({ result }) => result.desktopOutputId);
+      const browserResults = results.filter(({ result }) => result.storageKey);
+      if (nativeResults.length && window.anytoanyDesktop) {
+        await window.anytoanyDesktop.revealOutputFolder();
+        if (!browserResults.length) {
+          setNotice(
+            `${nativeResults.length.toLocaleString()} native outputs are saved in Downloads\\AnyToAny. The folder is open.`,
+          );
+          return;
+        }
+      }
+      if (!browserResults.length) {
+        setNotice("No browser-stored outputs are available to package.");
+        return;
+      }
+      setPacking(true);
+      setNotice(
+        `Preparing a ZIP of ${results.length.toLocaleString()} converted files. Large exports are streamed to disk where supported.`,
+      );
+      const usedNames = new Set<string>();
+      const entries = browserResults.map(({ file, result }) => {
+        const originalPath = file.webkitRelativePath
+          ? file.webkitRelativePath.replace(/[^/]+$/, result.fileName)
+          : result.fileName;
+        let name = originalPath;
+        let suffix = 2;
+        while (usedNames.has(name.toLowerCase())) {
+          const dot = originalPath.lastIndexOf(".");
+          const stem = dot > -1 ? originalPath.slice(0, dot) : originalPath;
+          const extension = dot > -1 ? originalPath.slice(dot) : "";
+          name = `${stem} (${suffix++})${extension}`;
+        }
+        usedNames.add(name.toLowerCase());
+        return { name, storageKey: result.storageKey as string, size: result.outputBytes };
+      });
+      const picker = (
+        window as Window & {
+          showSaveFilePicker?: (options?: {
+            suggestedName?: string;
+            types?: Array<{ description: string; accept: Record<string, string[]> }>;
+          }) => Promise<FileSystemFileHandle>;
+        }
+      ).showSaveFilePicker;
+      const fileHandlePromise = picker?.call(window, {
+        suggestedName: `anytoany-results-${Date.now()}.zip`,
+        types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }],
+      });
+      const fileHandle = fileHandlePromise ? await fileHandlePromise : undefined;
+      const archive = await createZipInWorker(entries, fileHandle, (completed, total) => {
+        setProgress({
+          label: `Packaging outputs · ${completed.toLocaleString()} / ${total.toLocaleString()}`,
+          current: completed,
+          total,
+        });
+      });
+      if (archive.blob) downloadBlob(archive.blob, `anytoany-results-${Date.now()}.zip`);
+      setNotice(
+        archive.saved
+          ? `ZIP archive saved with ${browserResults.length.toLocaleString()} browser outputs.${nativeResults.length ? ` ${nativeResults.length.toLocaleString()} native outputs are in Downloads\\AnyToAny.` : ""}`
+          : `ZIP download started with ${browserResults.length.toLocaleString()} browser outputs.${nativeResults.length ? ` ${nativeResults.length.toLocaleString()} native outputs are in Downloads\\AnyToAny.` : ""}`,
+      );
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not package the results.");
     } finally {
       setPacking(false);
+    }
+  }
+
+  async function saveResultsToFolder(): Promise<void> {
+    const picker = (
+      window as Window & {
+        showDirectoryPicker?: (options?: {
+          mode: "readwrite";
+        }) => Promise<FileSystemDirectoryHandle>;
+      }
+    ).showDirectoryPicker;
+    if (!picker) {
+      setNotice(
+        "Folder export is not supported by this browser. Use Download results to create a ZIP archive.",
+      );
+      return;
+    }
+    if (busy || packing || hasActiveConversion || hasPendingGroupChanges) return;
+    const results = queue.flatMap((item) =>
+      (item.results ?? []).map((output) => ({ file: item.file, result: output.result })),
+    );
+    if (!results.length) return;
+    const nativeResults = results.filter(({ result }) => result.desktopOutputId);
+    const browserResults = results.filter(({ result }) => result.storageKey);
+    if (nativeResults.length && window.anytoanyDesktop) {
+      await window.anytoanyDesktop.revealOutputFolder();
+      if (!browserResults.length) {
+        setNotice(
+          `${nativeResults.length.toLocaleString()} native outputs are already saved in Downloads\\AnyToAny. The folder is open.`,
+        );
+        return;
+      }
+      setNotice(
+        "Native outputs are in Downloads\\AnyToAny. Use Download results for browser-stored outputs.",
+      );
+      return;
+    }
+    const directoryPromise = picker.call(window, { mode: "readwrite" });
+    setPacking(true);
+    setNotice(
+      `Saving ${results.length.toLocaleString()} converted files to a folder. Keep this window open until export finishes.`,
+    );
+    const usedNames = new Set<string>();
+    let saved = 0;
+    let failed = 0;
+    try {
+      const root = await directoryPromise;
+      for (let index = 0; index < results.length; index += 1) {
+        const entry = results[index];
+        if (!entry) continue;
+        try {
+          if (!entry.result.storageKey)
+            throw new Error("This result is already stored as a native file on disk.");
+          const blob = await readStoredOutput(entry.result.storageKey);
+          if (!blob) throw new Error("The stored result is missing.");
+          const sourcePath = (entry.file.webkitRelativePath || entry.result.fileName).replace(
+            /\\/g,
+            "/",
+          );
+          const sourceParts = sourcePath
+            .split("/")
+            .filter((part) => part && part !== "." && part !== "..");
+          sourceParts.pop();
+          const relativePath = uniquePathName(
+            [...sourceParts.map(safeDirectoryName), safeDirectoryName(entry.result.fileName)].join(
+              "/",
+            ),
+            usedNames,
+          );
+          const outputParts = relativePath.split("/");
+          const fileName = outputParts.pop() ?? "converted";
+          let targetDirectory = root;
+          for (const part of outputParts) {
+            targetDirectory = await targetDirectory.getDirectoryHandle(part, { create: true });
+          }
+          const handle = await targetDirectory.getFileHandle(fileName, { create: true });
+          const writable = await handle.createWritable({ keepExistingData: false });
+          try {
+            await blob.stream().pipeTo(writable);
+          } catch (error) {
+            await writable.abort().catch(() => undefined);
+            throw error;
+          }
+          saved += 1;
+        } catch {
+          failed += 1;
+        }
+        if ((index + 1) % 25 === 0 || index + 1 === results.length) {
+          setProgress({
+            label: `Saving files · ${(index + 1).toLocaleString()} / ${results.length.toLocaleString()}`,
+            current: index + 1,
+            total: results.length,
+          });
+        }
+      }
+      setNotice(
+        `${saved.toLocaleString()} files saved to the selected folder.${failed ? ` ${failed.toLocaleString()} files could not be exported; their results remain stored in AnyToAny.` : " All outputs were exported successfully."}`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setNotice(
+        error instanceof DOMException && error.name === "AbortError"
+          ? "Folder export cancelled. Your converted results remain stored locally."
+          : `Folder export could not be completed: ${message}`,
+      );
+    } finally {
+      setPacking(false);
+      setProgress(null);
     }
   }
 
@@ -1940,6 +3147,10 @@ export default function App() {
             <span className="drop-note-explainer">
               Files are grouped automatically. Drag files anywhere on this page to add them.
             </span>
+            <span className="drop-note-explainer">
+              Up to 10,000 files per batch. Conversion runs sequentially and results are stored
+              locally.
+            </span>
           </section>
         )}
 
@@ -1956,7 +3167,8 @@ export default function App() {
                 </h2>
                 <p>
                   {groups.length} group{groups.length === 1 ? "" : "s"} ·{" "}
-                  {formatBytes(totalSourceBytes)} · drop more files anywhere
+                  {formatBytes(totalSourceBytes)} · {MAX_BROWSER_BATCH_FILES.toLocaleString()} file
+                  batch limit · drop more files anywhere
                 </p>
               </div>
               <div className="toolbar-actions">
@@ -2105,7 +3317,8 @@ export default function App() {
 
             {queue.length > 0 && (
               <div className="groups-list">
-                {groups.map((group, groupIndex) => {
+                {visibleGroups.map((group, visibleGroupIndex) => {
+                  const groupIndex = groupStart + visibleGroupIndex;
                   const targets = targetOptions(group);
                   const selectedIds = selectedTargets[group.key] ?? [];
                   const selected = group.items.filter((item) => item.selected);
@@ -2119,6 +3332,12 @@ export default function App() {
                       resolveOutputTargets(selectedIds, item.targetOverride).length > 0,
                   ).length;
                   const groupIsReady = group.support === "browser" && targets.length > 0;
+                  const maxFilePage = Math.max(
+                    0,
+                    Math.ceil(group.items.length / FILE_PAGE_SIZE) - 1,
+                  );
+                  const filePage = Math.min(filePageByGroup[group.key] ?? 0, maxFilePage);
+                  const fileStart = filePage * FILE_PAGE_SIZE;
                   const searchedTargets = visibleTargets(
                     targets,
                     formatSearch[group.key] ?? "",
@@ -2351,13 +3570,22 @@ export default function App() {
                       {(group.support !== "browser" ||
                         (group.family === "image" && !groupIsReady && !imageCodecLoading)) && (
                         <p className="group-description">
-                          The files remain on this device. Browser and desktop builds currently
-                          share the same conversion routes. Specialist native desktop engines are
-                          not connected in this release.
+                          The files remain on this device. Windows desktop builds use native media
+                          and PDF-to-Word engines where available; other routes remain limited to
+                          the browser capabilities shown in the format choices.
                         </p>
                       )}
+                      {group.family === "pdf" &&
+                        window.anytoanyDesktop?.isDesktop &&
+                        !pdfDocumentConversionAvailable && (
+                          <p className="desktop-route-note">
+                            PDF-to-Word export requires the bundled LibreOffice Writer engine.
+                            Prepare the desktop engine package and restart AnyToAny to enable DOCX
+                            and DOC outputs.
+                          </p>
+                        )}
                       <div className="group-files file-cards-grid">
-                        {group.items.map((item) => {
+                        {group.items.slice(fileStart, fileStart + FILE_PAGE_SIZE).map((item) => {
                           let status = "Ready";
                           if (item.status === "converting") status = "Converting…";
                           else if (item.status === "error") status = "Output issue";
@@ -2450,6 +3678,27 @@ export default function App() {
                                         blob={item.file}
                                         label={item.file.name}
                                         extension={ext}
+                                        nativePreviewDataUrl={item.desktopThumbnailDataUrl}
+                                        nativeSourceId={item.desktopSourceId}
+                                        ensureNativeSource={() => ensureDesktopSource(item)}
+                                        onNativeSourceRegistered={(sourceId) => {
+                                          if (
+                                            !queueRef.current.some((entry) => entry.id === item.id)
+                                          ) {
+                                            void window.anytoanyDesktop
+                                              ?.unregisterFile(sourceId)
+                                              .catch(() => undefined);
+                                            return;
+                                          }
+                                          setQueue((current) =>
+                                            current.map((entry) =>
+                                              entry.id === item.id
+                                                ? { ...entry, desktopSourceId: sourceId }
+                                                : entry,
+                                            ),
+                                          );
+                                        }}
+                                        skipVideoObjectUrl={Boolean(window.anytoanyDesktop)}
                                       />
                                     </div>
                                     <div className="comparison-caption">
@@ -2499,17 +3748,29 @@ export default function App() {
                                   </div>
                                   {item.results?.length ? (
                                     <div className="converted-preview-list">
-                                      {item.results.map((output) => (
+                                      {item.results.map((output, outputIndex) => (
                                         <ConvertedPreview
                                           key={output.targetId}
                                           output={output}
-                                          onDownload={() =>
-                                            downloadBlob(output.result.blob, output.result.fileName)
-                                          }
+                                          onDownload={() => {
+                                            void openConvertedOutput(output.result).catch(
+                                              (error: unknown) =>
+                                                setNotice(
+                                                  error instanceof Error
+                                                    ? error.message
+                                                    : "Could not open the converted output.",
+                                                ),
+                                            );
+                                          }}
                                           onRemove={() =>
                                             removeItemOutput(item.id, output.targetId)
                                           }
                                           disabled={busy || packing || item.status === "converting"}
+                                          previewEnabled={
+                                            queue.length <= 20 &&
+                                            group.items.length <= 10 &&
+                                            outputIndex < 2
+                                          }
                                         />
                                       ))}
                                     </div>
@@ -2697,9 +3958,84 @@ export default function App() {
                           );
                         })}
                       </div>
+                      {group.items.length > FILE_PAGE_SIZE && (
+                        <div className="group-files-pagination">
+                          <span>
+                            Showing {(fileStart + 1).toLocaleString()}–
+                            {Math.min(
+                              group.items.length,
+                              fileStart + FILE_PAGE_SIZE,
+                            ).toLocaleString()}{" "}
+                            of {group.items.length.toLocaleString()} files
+                          </span>
+                          <div className="group-files-pagination-actions">
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              disabled={filePage === 0}
+                              onClick={() =>
+                                setFilePageByGroup((current) => ({
+                                  ...current,
+                                  [group.key]: Math.max(0, filePage - 1),
+                                }))
+                              }
+                            >
+                              Previous
+                            </button>
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              disabled={filePage >= maxFilePage}
+                              onClick={() =>
+                                setFilePageByGroup((current) => ({
+                                  ...current,
+                                  [group.key]: Math.min(maxFilePage, filePage + 1),
+                                }))
+                              }
+                            >
+                              Next
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </section>
                   );
                 })}
+              </div>
+            )}
+            {groups.length > GROUP_PAGE_SIZE && (
+              <div className="groups-pagination">
+                <span>
+                  Showing {(groupStart + 1).toLocaleString()}–
+                  {Math.min(groups.length, groupStart + GROUP_PAGE_SIZE).toLocaleString()} of{" "}
+                  {groups.length.toLocaleString()} groups
+                </span>
+                <div className="groups-pagination-actions">
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    disabled={currentGroupPage === 0}
+                    onClick={() =>
+                      setGroupPage((current) =>
+                        Math.max(0, Math.min(currentGroupPage - 1, current - 1)),
+                      )
+                    }
+                  >
+                    Previous groups
+                  </button>
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    disabled={currentGroupPage >= maxGroupPage}
+                    onClick={() =>
+                      setGroupPage((current) =>
+                        Math.min(maxGroupPage, Math.max(currentGroupPage + 1, current + 1)),
+                      )
+                    }
+                  >
+                    Next groups
+                  </button>
+                </div>
               </div>
             )}
 
@@ -2803,11 +4139,22 @@ export default function App() {
                     className="secondary-action"
                     onClick={() => {
                       cancelRef.current = true;
-                      setNotice("Finishing the current file before stopping the batch…");
+                      const activeJobId = activeNativeJobIdRef.current;
+                      if (activeOcrConversionRef.current) {
+                        cancelBrowserConversions();
+                        setNotice("Cancelling the active PDF OCR operation…");
+                      } else if (activeJobId && window.anytoanyDesktop) {
+                        void window.anytoanyDesktop.cancelMedia(activeJobId).catch(() => undefined);
+                        setNotice("Cancelling the active native conversion…");
+                      } else {
+                        setNotice(
+                          "Finishing the current browser conversion before stopping the batch…",
+                        );
+                      }
                     }}
                     type="button"
                   >
-                    Stop after current file
+                    Stop conversion
                   </button>
                 ) : null}
                 <button
@@ -2825,6 +4172,23 @@ export default function App() {
                       : `Convert selected groups · ${convertibleSelectedCount} files · ${convertibleOutputCount} outputs`}{" "}
                   <span>↗</span>
                 </button>
+                {typeof (window as Window & { showDirectoryPicker?: unknown })
+                  .showDirectoryPicker === "function" && (
+                  <button
+                    className="secondary-action"
+                    onClick={() => void saveResultsToFolder()}
+                    disabled={
+                      !completedItems.length ||
+                      busy ||
+                      packing ||
+                      hasPendingGroupChanges ||
+                      hasActiveConversion
+                    }
+                    type="button"
+                  >
+                    Save to folder · {totalOutputCount.toLocaleString()} <span>↗</span>
+                  </button>
+                )}
                 <button
                   className="secondary-action"
                   onClick={() => void downloadResults()}
@@ -2842,7 +4206,7 @@ export default function App() {
               </div>
               {packing && (
                 <div className="packing-note">
-                  Preparing your results ZIP in a background worker…
+                  {progress?.label ?? "Preparing or exporting your converted files…"}
                 </div>
               )}
             </div>
@@ -2858,7 +4222,7 @@ export default function App() {
         </div>
         <p>
           {totalOutputCount
-            ? `${totalOutputCount} output${totalOutputCount === 1 ? "" : "s"} ready · ${formatBytes(totalOutputBytes)} in memory.`
+            ? `${totalOutputCount.toLocaleString()} output${totalOutputCount === 1 ? "" : "s"} ready · ${formatBytes(totalOutputBytes)} stored locally.`
             : "Your files are processed locally. Results remain in this page session until you download or clear them."}
         </p>
         <div className="footer-studio">

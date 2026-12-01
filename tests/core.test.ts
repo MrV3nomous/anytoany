@@ -28,7 +28,7 @@ describe("conversion option validation", () => {
 
   it("rejects zero or negative resize dimensions", () => {
     expect(validateConversionOptions({ ...defaults, width: 0 })).toContain(
-      "Width must be an integer between 1 and 100,000.",
+      "Width must be an integer between 1 and 16,384.",
     );
   });
 });

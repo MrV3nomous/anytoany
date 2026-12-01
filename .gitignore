@@ -8,11 +8,11 @@ Thumbs.db
 .env.*
 !.env.example
 .vscode/*.local.json
-# Generated builds and release artifacts
 /release/
 /test-results/
 /playwright-report/
 /.vercel/
 
-# TypeScript build output
 *.tsbuildinfo
+/build/ffmpeg/
+/build/libreoffice/

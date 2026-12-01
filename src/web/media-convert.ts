@@ -1,10 +1,26 @@
 import type { FFmpeg } from "@ffmpeg/ffmpeg";
 import type { BrowserTarget } from "./browser-catalog.js";
 import type { BrowserConversionResult, BrowserConvertOptions } from "./browser-convert.js";
+import {
+  registerBrowserConversionEngineCleanup,
+  runBrowserConversionTask,
+} from "./conversion-queue.js";
 
-const MEDIA_LIMIT_BYTES = 120 * 1024 * 1024;
+const MEDIA_LIMIT_BYTES = 75 * 1024 * 1024;
+const browserMemoryGb =
+  typeof navigator === "undefined"
+    ? 4
+    : Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4);
+const MAX_MEDIA_OUTPUT_BYTES =
+  browserMemoryGb <= 2
+    ? 32 * 1024 * 1024
+    : browserMemoryGb <= 4
+      ? 64 * 1024 * 1024
+      : 128 * 1024 * 1024;
+const MAX_FRAME_ARCHIVE_BYTES = Math.max(8 * 1024 * 1024, Math.floor(MAX_MEDIA_OUTPUT_BYTES / 2));
 
 let enginePromise: Promise<FFmpeg> | null = null;
+let nextMediaJobId = 1;
 
 const AUDIO_TARGETS: BrowserTarget[] = [
   {
@@ -398,15 +414,15 @@ function videoArguments(targetId: string, options: BrowserConvertOptions): strin
       "-b:a",
       "192k",
     ];
-  if (targetId === "video-gif")
-    return [
-      "-map",
-      "0:v:0",
-      "-vf",
-      `fps=12,scale=${options.width ?? 640}:-1:flags=lanczos`,
-      "-loop",
-      "0",
-    ];
+  if (targetId === "video-gif") {
+    const gifWidth = options.width ? String(options.width) : options.height ? "-2" : "640";
+    const gifHeight = options.height ? String(options.height) : "-2";
+    const gifScale =
+      options.width && options.height
+        ? `scale=${gifWidth}:${gifHeight}:force_original_aspect_ratio=decrease`
+        : `scale=${gifWidth}:${gifHeight}`;
+    return ["-map", "0:v:0", "-vf", `fps=12,${gifScale}:flags=lanczos`, "-loop", "0"];
+  }
   return [];
 }
 
@@ -414,7 +430,7 @@ export function getNativeMediaTargets(family: "video" | "audio"): BrowserTarget[
   return family === "video" ? VIDEO_TARGETS : AUDIO_TARGETS;
 }
 
-export async function convertMediaInBrowser(
+async function convertMediaInBrowserQueued(
   file: File,
   target: BrowserTarget,
   options: BrowserConvertOptions,
@@ -422,23 +438,38 @@ export async function convertMediaInBrowser(
 ): Promise<BrowserConversionResult> {
   if (file.size > MEDIA_LIMIT_BYTES)
     throw new Error(
-      "Browser media conversion is limited to 120 MB per file. Use the CLI for larger media.",
+      "Browser media conversion is limited to 75 MB per file. Use the CLI for larger media.",
     );
   const engine = await getEngine();
+  const jobPrefix = `job-${nextMediaJobId++}`;
   const extension = file.name.toLowerCase().match(/\.([a-z0-9.]+)$/)?.[1] ?? "bin";
-  const inputName = `source.${extension.replace(/[^a-z0-9.]/g, "")}`;
+  const safeExtension = extension.replace(/[^a-z0-9.]/g, "") || "bin";
+  const inputName = `${jobPrefix}-source.${safeExtension}`;
   const isFrames = target.id === "video-frames";
   const isWaveform = target.id === "audio-waveform";
   const outputExtension = isFrames ? "zip" : isWaveform ? "png" : target.extension;
-  const outputFileName = `output.${outputExtension}`;
+  const outputFileName = `${jobPrefix}-output.${outputExtension}`;
+  const framePrefix = `${jobPrefix}-frame-`;
+  const framePattern = `${framePrefix}%04d.jpg`;
+  const logLines: string[] = [];
+  const logHandler = ({ message }: { message: string }) => {
+    if (!message?.trim()) return;
+    logLines.push(message.trim());
+    if (logLines.length > 12) logLines.shift();
+  };
   const progressHandler = ({ progress, time }: { progress: number; time: number }) => {
     const duration = Number.isFinite(time) && time > 0 ? time / 1_000_000 : 0;
-    onProgress?.(
-      duration,
-      duration > 0 ? Math.max(duration, duration / Math.max(progress, 0.01)) : 100,
-    );
+    try {
+      onProgress?.(
+        duration,
+        duration > 0 ? Math.max(duration, duration / Math.max(progress, 0.01)) : 100,
+      );
+    } catch {
+      return;
+    }
   };
   engine.on("progress", progressHandler);
+  engine.on("log", logHandler);
   try {
     await engine.writeFile(inputName, new Uint8Array(await file.arrayBuffer()));
     let args: string[];
@@ -460,25 +491,40 @@ export async function convertMediaInBrowser(
         "fps=1,scale=1280:-2:force_original_aspect_ratio=decrease",
         "-frames:v",
         "240",
-        "frame-%04d.jpg",
+        framePattern,
       ];
-      const code = await engine.exec(args, 0);
+      const frameOutputIndex = args.lastIndexOf(framePattern);
+      if (frameOutputIndex >= 0)
+        args.splice(frameOutputIndex, 0, "-fs", String(MAX_FRAME_ARCHIVE_BYTES));
+      const code = await engine.exec(args);
       if (code !== 0) throw new Error("FFmpeg could not extract frames from this video.");
       const { zipSync } = await import("fflate");
       const entries: Record<string, Uint8Array> = {};
+      let frameBytes = 0;
       for (let index = 1; index <= 240; index += 1) {
-        const frameName = `frame-${String(index).padStart(4, "0")}.jpg`;
+        const frameName = `${framePrefix}${String(index).padStart(4, "0")}.jpg`;
+        let data: Uint8Array | null = null;
         try {
-          const data = await engine.readFile(frameName);
-          if (!(data instanceof Uint8Array) || !data.length) break;
-          entries[frameName] = data;
-          await engine.deleteFile(frameName);
+          const frame = await engine.readFile(frameName);
+          if (frame instanceof Uint8Array && frame.length) data = frame;
         } catch {
           break;
         }
+        if (!data) break;
+        frameBytes += data.byteLength;
+        if (frameBytes >= MAX_FRAME_ARCHIVE_BYTES)
+          throw new Error(
+            `Extracted frames exceed this device's ${Math.round(MAX_FRAME_ARCHIVE_BYTES / 1024 / 1024)} MB browser safety limit.`,
+          );
+        entries[`frame-${String(index).padStart(4, "0")}.jpg`] = data;
+        await engine.deleteFile(frameName).catch(() => undefined);
       }
       if (!Object.keys(entries).length) throw new Error("No video frames could be extracted.");
       const archive = zipSync(entries, { level: 3 });
+      if (archive.byteLength > MAX_FRAME_ARCHIVE_BYTES)
+        throw new Error(
+          `The frame archive exceeds this device's ${Math.round(MAX_FRAME_ARCHIVE_BYTES / 1024 / 1024)} MB browser safety limit.`,
+        );
       const archiveBuffer = archive.buffer.slice(
         archive.byteOffset,
         archive.byteOffset + archive.byteLength,
@@ -508,16 +554,34 @@ export async function convertMediaInBrowser(
     } else {
       args = ["-i", inputName, ...videoArguments(target.id, options), outputFileName];
     }
-    const exitCode = await engine.exec(args, 0);
-    if (exitCode !== 0)
+    const outputArgument = isFrames ? framePattern : outputFileName;
+    const outputIndex = args.lastIndexOf(outputArgument);
+    if (outputIndex >= 0)
+      args.splice(
+        outputIndex,
+        0,
+        "-fs",
+        String(isFrames ? MAX_FRAME_ARCHIVE_BYTES : MAX_MEDIA_OUTPUT_BYTES),
+      );
+    const exitCode = await engine.exec(args);
+    if (exitCode !== 0) {
+      const details = logLines.slice(-4).join(" ").replace(/\s+/g, " ").slice(0, 700);
       throw new Error(
         target.id.startsWith("extract-subtitle-")
-          ? "No compatible embedded subtitle stream was found, or this FFmpeg build cannot export it."
-          : "The browser FFmpeg engine could not decode this input or encode the selected format. Try another target or use the CLI with your installed FFmpeg build.",
+          ? `No compatible embedded subtitle stream was found, or this FFmpeg build cannot export it.${details ? ` ${details}` : ""}`
+          : [
+              "The browser FFmpeg engine could not decode this input or encode the selected format.",
+              details || "Try another target or use the CLI with your installed FFmpeg build.",
+            ].join(" "),
       );
+    }
     const output = await engine.readFile(outputFileName);
     if (!(output instanceof Uint8Array) || !output.length)
       throw new Error("FFmpeg returned an empty result.");
+    if (output.byteLength >= MAX_MEDIA_OUTPUT_BYTES)
+      throw new Error(
+        `The media output reached this device's ${Math.round(MAX_MEDIA_OUTPUT_BYTES / 1024 / 1024)} MB browser safety limit. Use the CLI for larger media.`,
+      );
     const outputBuffer = output.slice().buffer as ArrayBuffer;
     const blob = new Blob([outputBuffer], { type: mimeFor(target) });
     return {
@@ -527,12 +591,70 @@ export async function convertMediaInBrowser(
       sourceBytes: file.size,
       outputBytes: blob.size,
     };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (
+      /memory access out of bounds|out of memory|wasm.*memory|worker.*(?:crash|terminated|stopped)|runtimeerror/i.test(
+        message,
+      )
+    ) {
+      const current = enginePromise;
+      enginePromise = null;
+      try {
+        if (current && (await current) === engine) engine.terminate();
+      } catch {
+        try {
+          engine.terminate();
+        } catch (terminationError) {
+          void terminationError;
+        }
+      }
+    }
+    throw error;
   } finally {
     engine.off("progress", progressHandler);
+    engine.off("log", logHandler);
     for (const name of [inputName, outputFileName]) {
       try {
         await engine.deleteFile(name);
-      } catch {}
+      } catch (cleanupError) {
+        void cleanupError;
+      }
+    }
+    if (isFrames) {
+      for (let index = 1; index <= 240; index += 1) {
+        try {
+          await engine.deleteFile(`${framePrefix}${String(index).padStart(4, "0")}.jpg`);
+        } catch (cleanupError) {
+          void cleanupError;
+        }
+      }
     }
   }
+}
+
+async function releaseMediaEngine(): Promise<void> {
+  const current = enginePromise;
+  enginePromise = null;
+  if (!current) return;
+  try {
+    const engine = await current;
+    engine.terminate();
+  } catch {
+    return;
+  }
+}
+
+registerBrowserConversionEngineCleanup("media", releaseMediaEngine);
+
+export function convertMediaInBrowser(
+  file: File,
+  target: BrowserTarget,
+  options: BrowserConvertOptions,
+  onProgress?: (current: number, total: number) => void,
+): Promise<BrowserConversionResult> {
+  return runBrowserConversionTask(
+    () => convertMediaInBrowserQueued(file, target, options, onProgress),
+    "media",
+  );
 }

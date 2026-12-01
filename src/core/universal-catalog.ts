@@ -784,7 +784,7 @@ export const CONVERSION_ROUTES: readonly ConversionRoute[] = [
     engine: "ffmpeg",
     operation: "transcode video between supported codecs and containers",
     status: "implemented",
-    note: "CLI uses the installed FFmpeg build; browser uses FFmpeg WebAssembly with a 120 MB per-file limit.",
+    note: "CLI uses the installed FFmpeg build; browser uses FFmpeg WebAssembly with a 75 MB per-file limit.",
   },
   {
     id: "video-audio-extract",
