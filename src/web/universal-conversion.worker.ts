@@ -1,7 +1,9 @@
-import { gunzipSync, gzipSync, strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { gzipSync, strFromU8, strToU8, zipSync } from "fflate";
 import { applyPalette, GIFEncoder, quantize } from "gifenc";
 import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
 import UTIF from "utif";
+import { getPresentationSlideOrder } from "../core/presentation.js";
+import { unzipWithinLimits, validateZipArchive } from "../core/zip-safety.js";
 
 interface BrowserOptions {
   quality: number;
@@ -46,13 +48,57 @@ type WorkerResponse =
   | { id: number; ok: false; error: string };
 
 const MAX_FILE_BYTES = 75 * 1024 * 1024;
-const deviceMemoryGb = Number(
-  (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4,
-);
+const deviceMemoryGb =
+  typeof navigator === "undefined"
+    ? 4
+    : Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4);
 const MAX_PIXELS = deviceMemoryGb <= 2 ? 4_000_000 : deviceMemoryGb <= 4 ? 10_000_000 : 18_000_000;
 const MAX_ARCHIVE_FILES = 1_000;
-const MAX_ARCHIVE_EXPANDED_BYTES = 200 * 1024 * 1024;
-const MAX_ARCHIVE_ENTRY_BYTES = 75 * 1024 * 1024;
+const MAX_ARCHIVE_EXPANDED_BYTES =
+  deviceMemoryGb <= 2
+    ? 32 * 1024 * 1024
+    : deviceMemoryGb <= 4
+      ? 64 * 1024 * 1024
+      : 128 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRY_BYTES = Math.min(32 * 1024 * 1024, MAX_ARCHIVE_EXPANDED_BYTES);
+const MAX_PDF_ARCHIVE_BYTES =
+  deviceMemoryGb <= 2
+    ? 32 * 1024 * 1024
+    : deviceMemoryGb <= 4
+      ? 64 * 1024 * 1024
+      : 128 * 1024 * 1024;
+const MAX_PDF_TEXT_CHARACTERS = 4 * 1024 * 1024;
+const MAX_PDF_PAGES = 500;
+const MAX_PRESENTATION_SLIDES = 200;
+const MAX_WORKBOOK_SHEETS = 100;
+const MAX_WORKBOOK_CELLS = deviceMemoryGb <= 2 ? 40_000 : deviceMemoryGb <= 4 ? 80_000 : 160_000;
+const MAX_WORKBOOK_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_TEXT_INPUT_BYTES =
+  deviceMemoryGb <= 2 ? 4 * 1024 * 1024 : deviceMemoryGb <= 4 ? 8 * 1024 * 1024 : 16 * 1024 * 1024;
+const MAX_TEXT_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_SUBTITLE_INPUT_BYTES =
+  deviceMemoryGb <= 2 ? 4 * 1024 * 1024 : deviceMemoryGb <= 4 ? 8 * 1024 * 1024 : 16 * 1024 * 1024;
+const MAX_TEXT_TABLE_CELLS =
+  deviceMemoryGb <= 2 ? 100_000 : deviceMemoryGb <= 4 ? 250_000 : 500_000;
+const MAX_TEXT_TABLE_COLUMNS = 4_096;
+const MAX_TEXT_JSON_RECORDS = 50_000;
+const MAX_TEXT_JSON_TOKENS = Math.min(1_000_000, MAX_TEXT_TABLE_CELLS * 2);
+const MAX_TEXT_JSON_DEPTH = 128;
+const MAX_SUBTITLE_CUES = deviceMemoryGb <= 2 ? 25_000 : deviceMemoryGb <= 4 ? 50_000 : 100_000;
+const MAX_SUBTITLE_LINES =
+  deviceMemoryGb <= 2 ? 250_000 : deviceMemoryGb <= 4 ? 500_000 : 1_000_000;
+const MAX_WORKBOOK_EXPANDED_BYTES =
+  deviceMemoryGb <= 2
+    ? 16 * 1024 * 1024
+    : deviceMemoryGb <= 4
+      ? 32 * 1024 * 1024
+      : 64 * 1024 * 1024;
+const MAX_BROWSER_RESULT_BYTES =
+  deviceMemoryGb <= 2
+    ? 64 * 1024 * 1024
+    : deviceMemoryGb <= 4
+      ? 128 * 1024 * 1024
+      : 250 * 1024 * 1024;
 
 type MagickModule = typeof import("@imagemagick/magick-wasm");
 let magickModulePromise: Promise<MagickModule> | null = null;
@@ -100,7 +146,21 @@ async function getMagickModule(): Promise<MagickModule> {
     magickModulePromise = (async () => {
       const module = await import("@imagemagick/magick-wasm");
       const wasmAsset = await import("@imagemagick/magick-wasm/magick.wasm?url");
-      await module.initializeImageMagick(new URL(wasmAsset.default, self.location.href));
+      const wasmUrl = new URL(wasmAsset.default, self.location.href);
+      const response = await fetch(wasmUrl);
+
+      if (!response.ok) {
+        throw new Error(
+          `Could not load the ImageMagick WASM asset (${response.status} ${response.statusText}).`,
+        );
+      }
+
+      const wasmBytes = new Uint8Array(await response.arrayBuffer());
+      if (wasmBytes.byteLength === 0) {
+        throw new Error("The ImageMagick WASM asset was empty.");
+      }
+
+      await module.initializeImageMagick(wasmBytes);
       return module;
     })().catch((error: unknown) => {
       magickModulePromise = null;
@@ -159,6 +219,7 @@ async function convertWithMagick(
   options: BrowserOptions,
 ): Promise<BrowserResult> {
   if (file.size > MAX_FILE_BYTES) throw new Error("This file exceeds the 75 MB browser limit.");
+  await assertImageDimensions(file);
   const targetName = targetId.slice("magick:".length).toUpperCase();
   const module = await getMagickModule();
   const formatInfo = module.Magick.supportedFormats.find(
@@ -211,16 +272,11 @@ async function convertWithMagick(
 
   const extension = extensionForMagickFormat(targetName);
   const mimeType = formatInfo.mimeType ?? "application/octet-stream";
-  const safeBytes = outputBytes.slice();
-  const blob = new Blob(
-    [
-      safeBytes.buffer.slice(
-        safeBytes.byteOffset,
-        safeBytes.byteOffset + safeBytes.byteLength,
-      ) as ArrayBuffer,
-    ],
-    { type: mimeType },
-  );
+  if (outputBytes.byteLength > MAX_BROWSER_RESULT_BYTES)
+    throw new Error(
+      `This device's browser output limit is ${Math.round(MAX_BROWSER_RESULT_BYTES / 1024 / 1024)} MB. Use the desktop edition for larger results.`,
+    );
+  const blob = new Blob([outputBytes], { type: mimeType });
   return result(file, extension, mimeType, blob);
 }
 
@@ -232,6 +288,11 @@ function outputName(fileName: string, extension: string): string {
 }
 
 function result(file: File, extension: string, mimeType: string, blob: Blob): BrowserResult {
+  if (blob.size <= 0) throw new Error("The conversion engine returned an empty output file.");
+  if (blob.size > MAX_BROWSER_RESULT_BYTES)
+    throw new Error(
+      `This device's browser output limit is ${Math.round(MAX_BROWSER_RESULT_BYTES / 1024 / 1024)} MB. Use the desktop edition for larger results.`,
+    );
   return {
     fileName: outputName(file.name, extension),
     mimeType,
@@ -255,8 +316,83 @@ function resizeDimensions(
   };
 }
 
+function assertPixelDimensions(width: number, height: number): void {
+  if (
+    !Number.isSafeInteger(width) ||
+    !Number.isSafeInteger(height) ||
+    width < 1 ||
+    height < 1 ||
+    width * height > MAX_PIXELS
+  ) {
+    throw new Error("This image exceeds the browser pixel safety limit for this device.");
+  }
+}
+
+async function assertImageDimensions(file: File): Promise<void> {
+  const bytes = new Uint8Array(await file.slice(0, Math.min(file.size, 1024 * 1024)).arrayBuffer());
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const is = (...values: number[]) => values.every((value, index) => bytes[index] === value);
+  if (is(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) && bytes.length >= 24) {
+    assertPixelDimensions(view.getUint32(16), view.getUint32(20));
+    return;
+  }
+  if (
+    (is(0x47, 0x49, 0x46, 0x38, 0x37, 0x61) || is(0x47, 0x49, 0x46, 0x38, 0x39, 0x61)) &&
+    bytes.length >= 10
+  ) {
+    assertPixelDimensions(view.getUint16(6, true), view.getUint16(8, true));
+    return;
+  }
+  if (is(0x42, 0x4d) && bytes.length >= 26) {
+    const width = view.getInt32(18, true);
+    const height = Math.abs(view.getInt32(22, true));
+    assertPixelDimensions(width, height);
+    return;
+  }
+  if (
+    bytes.length >= 30 &&
+    is(0x52, 0x49, 0x46, 0x46) &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50 &&
+    bytes[12] === 0x56 &&
+    bytes[13] === 0x50 &&
+    bytes[14] === 0x38 &&
+    bytes[15] === 0x58
+  ) {
+    const width = 1 + bytes[24] + (bytes[25] << 8) + (bytes[26] << 16);
+    const height = 1 + bytes[27] + (bytes[28] << 8) + (bytes[29] << 16);
+    assertPixelDimensions(width, height);
+    return;
+  }
+  if (is(0xff, 0xd8)) {
+    let offset = 2;
+    while (offset + 4 <= bytes.length) {
+      if (bytes[offset] !== 0xff) break;
+      const marker = bytes[offset + 1];
+      offset += 2;
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (offset + 2 > bytes.length) break;
+      const length = view.getUint16(offset);
+      if (length < 2 || offset + length > bytes.length) break;
+      if (
+        [0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(
+          marker,
+        )
+      ) {
+        if (length < 7) break;
+        assertPixelDimensions(view.getUint16(offset + 5), view.getUint16(offset + 3));
+        return;
+      }
+      offset += length;
+    }
+  }
+}
+
 async function decodeImage(file: File): Promise<ImageBitmap> {
   const lower = file.name.toLowerCase();
+  await assertImageDimensions(file);
   if (/\.(heic|heif|hif|heifs)$/.test(lower) || /image\/hei[cf]/.test(file.type)) {
     const { heicTo } = await import("heic-to/next");
     const png = await heicTo({ blob: file, type: "image/png" });
@@ -267,12 +403,18 @@ async function decodeImage(file: File): Promise<ImageBitmap> {
     const bytes = await file.arrayBuffer();
     const ifds = UTIF.decode(bytes);
     if (!ifds.length) throw new Error("The TIFF file contains no readable image page.");
-    UTIF.decodeImage(bytes, ifds[0]);
-    const rgba = UTIF.toRGBA8(ifds[0]);
     const width = Number(ifds[0].width);
     const height = Number(ifds[0].height);
-    if (!width || !height || width * height > MAX_PIXELS)
+    if (
+      !Number.isSafeInteger(width) ||
+      !Number.isSafeInteger(height) ||
+      width < 1 ||
+      height < 1 ||
+      width * height > MAX_PIXELS
+    )
       throw new Error("The TIFF image exceeds the browser pixel safety limit.");
+    UTIF.decodeImage(bytes, ifds[0]);
+    const rgba = UTIF.toRGBA8(ifds[0]);
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Could not create a TIFF decoding surface.");
@@ -453,56 +595,66 @@ async function convertImage(
 }
 
 function safeArchivePath(path: string): string {
-  const cleaned = path.replace(/\\/g, "/").replace(/^\/+/, "");
-  const parts = cleaned.split("/").filter((part) => part && part !== "." && part !== "..");
+  if (!path || path.includes("\0")) return "";
+  const normalized = path.replace(/\\/g, "/");
+  if (normalized.startsWith("/") || /^[a-z]:/i.test(normalized)) return "";
+  const parts = normalized.split("/").filter((part) => part && part !== ".");
+  if (parts.some((part) => part === "..")) return "";
   return parts.join("/");
 }
 
+const BROWSER_ZIP_LIMITS = {
+  maxEntries: MAX_ARCHIVE_FILES,
+  maxCompressedBytes: MAX_FILE_BYTES,
+  maxExpandedBytes: MAX_ARCHIVE_EXPANDED_BYTES,
+  maxEntryBytes: MAX_ARCHIVE_ENTRY_BYTES,
+  maxCompressionRatio: 500,
+};
+
 function inspectZip(bytes: Uint8Array): void {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const searchStart = Math.max(0, bytes.length - 65_557);
-  let eocd = -1;
-  for (let i = bytes.length - 22; i >= searchStart; i -= 1) {
-    if (view.getUint32(i, true) === 0x06054b50) {
-      eocd = i;
-      break;
-    }
-  }
-  if (eocd < 0) throw new Error("This ZIP file has no valid central directory.");
-  const count = view.getUint16(eocd + 10, true);
-  const centralOffset = view.getUint32(eocd + 16, true);
-  if (count === 0xffff || centralOffset === 0xffffffff)
+  validateZipArchive(bytes, BROWSER_ZIP_LIMITS);
+}
+
+function unzipSafe(bytes: Uint8Array): Record<string, Uint8Array> {
+  return unzipWithinLimits(bytes, BROWSER_ZIP_LIMITS);
+}
+
+async function gunzipBounded(bytes: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === "undefined")
     throw new Error(
-      "ZIP64 archives are not supported in the browser converter yet; use the desktop edition.",
+      "Bounded GZIP extraction is unavailable in this browser. Use the desktop edition.",
     );
-  if (count > MAX_ARCHIVE_FILES)
-    throw new Error("This archive contains too many entries for browser processing.");
-  let position = centralOffset;
-  let expanded = 0;
-  for (let index = 0; index < count; index += 1) {
-    if (view.getUint32(position, true) !== 0x02014b50)
-      throw new Error("The ZIP central directory is damaged.");
-    const flags = view.getUint16(position + 8, true);
-    const compressed = view.getUint32(position + 20, true);
-    const uncompressed = view.getUint32(position + 24, true);
-    const nameLength = view.getUint16(position + 28, true);
-    const extraLength = view.getUint16(position + 30, true);
-    const commentLength = view.getUint16(position + 32, true);
-    if ((flags & 1) !== 0)
-      throw new Error("Password-protected ZIP entries cannot be processed in the browser.");
-    if (compressed === 0xffffffff || uncompressed === 0xffffffff)
-      throw new Error("ZIP64 entries require the desktop edition.");
-    if (uncompressed > MAX_ARCHIVE_ENTRY_BYTES)
-      throw new Error("An archive entry exceeds the browser extraction limit.");
-    if (compressed > 0 && uncompressed / compressed > 500)
-      throw new Error(
-        "This archive has an unusually high compression ratio and was blocked for safety.",
-      );
-    expanded += uncompressed;
-    if (expanded > MAX_ARCHIVE_EXPANDED_BYTES)
-      throw new Error("The extracted archive would exceed the 200 MB browser safety limit.");
-    position += 46 + nameLength + extraLength + commentLength;
+  const input = bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
+  const stream = new Blob([input]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const item = await reader.read();
+      if (item.done) break;
+      total += item.value.byteLength;
+      if (total > MAX_ARCHIVE_EXPANDED_BYTES) {
+        await reader.cancel();
+        throw new Error(
+          `The expanded GZIP data exceeds the ${Math.round(MAX_ARCHIVE_EXPANDED_BYTES / 1024 / 1024)} MB browser safety limit.`,
+        );
+      }
+      chunks.push(item.value);
+    }
+  } finally {
+    reader.releaseLock();
   }
+  const output = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    output.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return output;
 }
 
 function parseTar(bytes: Uint8Array): Record<string, Uint8Array> {
@@ -516,7 +668,10 @@ function parseTar(bytes: Uint8Array): Record<string, Uint8Array> {
     const decoder = new TextDecoder();
     const name = decoder.decode(header.subarray(0, 100)).replace(/\0.*$/, "");
     const prefix = decoder.decode(header.subarray(345, 500)).replace(/\0.*$/, "");
-    const path = safeArchivePath(prefix ? `${prefix}/${name}` : name);
+    const rawPath = prefix ? `${prefix}/${name}` : name;
+    const path = safeArchivePath(rawPath);
+    if (!path && rawPath.trim())
+      throw new Error("The TAR contains an unsafe or invalid entry path.");
     const sizeText = decoder.decode(header.subarray(124, 136)).replace(/\0.*$/, "").trim();
     const size = Number.parseInt(sizeText || "0", 8);
     const type = header[156];
@@ -525,13 +680,16 @@ function parseTar(bytes: Uint8Array): Record<string, Uint8Array> {
     const dataStart = offset + 512;
     const dataEnd = dataStart + size;
     if (dataEnd > bytes.length) throw new Error("The TAR archive is truncated.");
-    if (path && type !== 53 && type !== 50) {
+    if (path && (type === 0 || type === 48)) {
       if (++count > MAX_ARCHIVE_FILES)
         throw new Error("This TAR contains too many entries for browser processing.");
       totalBytes += size;
       if (totalBytes > MAX_ARCHIVE_EXPANDED_BYTES)
-        throw new Error("The expanded TAR exceeds the 200 MB browser safety limit.");
-      files[path] = bytes.slice(dataStart, dataEnd);
+        throw new Error(
+          `The expanded TAR exceeds the ${Math.round(MAX_ARCHIVE_EXPANDED_BYTES / 1024 / 1024)} MB browser safety limit.`,
+        );
+      if (Object.hasOwn(files, path)) throw new Error("The TAR contains duplicate entry paths.");
+      files[path] = bytes.subarray(dataStart, dataEnd);
     }
     offset = dataStart + Math.ceil(size / 512) * 512;
   }
@@ -598,15 +756,14 @@ async function convertArchive(
   const bytes = new Uint8Array(await file.arrayBuffer());
   let files: Record<string, Uint8Array>;
   if (lower.endsWith(".zip")) {
-    inspectZip(bytes);
-    const unzipped = unzipSync(bytes) as Record<string, Uint8Array>;
+    const unzipped = unzipSafe(bytes);
     files = {};
     for (const [path, content] of Object.entries(unzipped)) {
       const safe = safeArchivePath(path);
       if (safe && !path.endsWith("/")) files[safe] = content;
     }
   } else if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
-    files = parseTar(gunzipSync(bytes));
+    files = parseTar(await gunzipBounded(bytes));
   } else if (lower.endsWith(".tar")) {
     files = parseTar(bytes);
   } else {
@@ -618,7 +775,7 @@ async function convertArchive(
   if (count > MAX_ARCHIVE_FILES) throw new Error("Archive entry limit exceeded.");
   const total = Object.values(files).reduce((sum, content) => sum + content.length, 0);
   if (total > MAX_ARCHIVE_EXPANDED_BYTES)
-    throw new Error("Archive expansion exceeded the 200 MB browser limit.");
+    throw new Error("Archive expansion exceeded the browser safety limit.");
 
   let output: Uint8Array;
   let mime: string;
@@ -650,6 +807,26 @@ function parseDelimited(source: string, delimiter: string): string[][] {
   let row: string[] = [];
   let cell = "";
   let quoted = false;
+  let cellCount = 0;
+  const pushCell = () => {
+    if (row.length >= MAX_TEXT_TABLE_COLUMNS || ++cellCount > MAX_TEXT_TABLE_CELLS) {
+      throw new Error(
+        `The delimited text exceeds this device's ${MAX_TEXT_TABLE_CELLS.toLocaleString()}-cell browser safety limit.`,
+      );
+    }
+    row.push(cell);
+    cell = "";
+  };
+  const pushRow = () => {
+    pushCell();
+    if (rows.length >= MAX_TEXT_JSON_RECORDS) {
+      throw new Error(
+        `The delimited text exceeds the ${MAX_TEXT_JSON_RECORDS.toLocaleString()}-row browser safety limit.`,
+      );
+    }
+    rows.push(row);
+    row = [];
+  };
   for (let index = 0; index < source.length; index += 1) {
     const char = source[index];
     if (char === '"') {
@@ -658,19 +835,131 @@ function parseDelimited(source: string, delimiter: string): string[][] {
         index += 1;
       } else quoted = !quoted;
     } else if (char === delimiter && !quoted) {
-      row.push(cell);
-      cell = "";
+      pushCell();
     } else if ((char === "\n" || char === "\r") && !quoted) {
       if (char === "\r" && source[index + 1] === "\n") index += 1;
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
+      pushRow();
     } else cell += char;
   }
-  row.push(cell);
-  if (row.some((value) => value.length) || rows.length === 0) rows.push(row);
+  pushCell();
+  if (row.some((value) => value.length) || rows.length === 0) {
+    if (rows.length >= MAX_TEXT_JSON_RECORDS) {
+      throw new Error(
+        `The delimited text exceeds the ${MAX_TEXT_JSON_RECORDS.toLocaleString()}-row browser safety limit.`,
+      );
+    }
+    rows.push(row);
+  }
   return rows;
+}
+
+function assertJsonComplexity(source: string): number {
+  let quoted = false;
+  let escaped = false;
+  let depth = 0;
+  let tokens = 0;
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') {
+      quoted = true;
+      continue;
+    }
+    if (char === "{" || char === "[") {
+      depth += 1;
+      tokens += 1;
+      if (depth > MAX_TEXT_JSON_DEPTH)
+        throw new Error(
+          `JSON nesting exceeds the ${MAX_TEXT_JSON_DEPTH}-level browser safety limit.`,
+        );
+    } else if (char === "}" || char === "]") {
+      depth -= 1;
+      if (depth < 0) throw new Error("The JSON structure is invalid.");
+    } else if (char === "," || char === ":") {
+      tokens += 1;
+    }
+    if (tokens > MAX_TEXT_JSON_TOKENS)
+      throw new Error(
+        `The JSON data exceeds this device's ${MAX_TEXT_JSON_TOKENS.toLocaleString()}-token browser safety limit.`,
+      );
+  }
+  if (quoted || depth !== 0) throw new Error("The JSON structure is incomplete or invalid.");
+  return tokens;
+}
+
+function parseBoundedJson(source: string): unknown {
+  assertJsonComplexity(source);
+  return JSON.parse(source) as unknown;
+}
+
+function parseBoundedJsonLines(source: string): unknown[] {
+  const records: unknown[] = [];
+  let totalTokens = 0;
+  let start = 0;
+  for (let index = 0; index <= source.length; index += 1) {
+    if (index !== source.length && source[index] !== "\n" && source[index] !== "\r") continue;
+    const line = source.slice(start, index).trim();
+    if (line) {
+      if (records.length >= MAX_TEXT_JSON_RECORDS)
+        throw new Error(
+          `The JSON Lines file exceeds the ${MAX_TEXT_JSON_RECORDS.toLocaleString()}-record browser safety limit.`,
+        );
+      totalTokens += assertJsonComplexity(line);
+      if (totalTokens > MAX_TEXT_JSON_TOKENS)
+        throw new Error(
+          `The JSON Lines file exceeds this device's ${MAX_TEXT_JSON_TOKENS.toLocaleString()}-token browser safety limit.`,
+        );
+      records.push(JSON.parse(line) as unknown);
+    }
+    if (source[index] === "\r" && source[index + 1] === "\n") index += 1;
+    start = index + 1;
+  }
+  return records;
+}
+
+function jsonRecordsToRows(records: unknown): string[][] {
+  const list = Array.isArray(records) ? records : [records];
+  if (list.length > MAX_TEXT_JSON_RECORDS)
+    throw new Error(
+      `The JSON data exceeds the ${MAX_TEXT_JSON_RECORDS.toLocaleString()}-record browser safety limit.`,
+    );
+  const headerSet = new Set<string>();
+  for (const record of list) {
+    if (record === null || typeof record !== "object") continue;
+    for (const key of Object.keys(record)) {
+      headerSet.add(key);
+      if (headerSet.size > MAX_TEXT_TABLE_COLUMNS)
+        throw new Error(
+          `JSON records exceed the ${MAX_TEXT_TABLE_COLUMNS.toLocaleString()}-column browser safety limit.`,
+        );
+    }
+  }
+  const headers = [...headerSet];
+  if ((list.length + 1) * Math.max(1, headers.length) > MAX_TEXT_TABLE_CELLS)
+    throw new Error(
+      `The JSON data exceeds this device's ${MAX_TEXT_TABLE_CELLS.toLocaleString()}-cell browser safety limit.`,
+    );
+  return [
+    headers,
+    ...list.map((record) =>
+      headers.map((header) => {
+        const value =
+          record !== null && typeof record === "object"
+            ? (record as Record<string, unknown>)[header]
+            : undefined;
+        return value === null || value === undefined
+          ? ""
+          : typeof value === "object"
+            ? JSON.stringify(value)
+            : String(value);
+      }),
+    ),
+  ];
 }
 
 function stringifyDelimited(rows: string[][], delimiter: string): string {
@@ -766,6 +1055,10 @@ function markdownToHtml(value: string): string {
 }
 
 async function textToPdf(text: string): Promise<Blob> {
+  if (text.length > MAX_PDF_TEXT_CHARACTERS)
+    throw new Error(
+      "Text is too large to generate a safe browser PDF. Reduce the input size or use the CLI.",
+    );
   const document = await PDFDocument.create();
   const font = await document.embedFont(StandardFonts.Helvetica);
   const fontSize = 10;
@@ -780,6 +1073,7 @@ async function textToPdf(text: string): Promise<Blob> {
       wrapped.push(line.slice(index, index + maxChars));
     return wrapped;
   });
+  if (lines.length > 52_000) throw new Error("The PDF would exceed the browser page safety limit.");
   let page = document.addPage([pageWidth, pageHeight]);
   let y = pageHeight - margin;
   for (const line of lines) {
@@ -808,6 +1102,10 @@ async function textToPdf(text: string): Promise<Blob> {
 }
 
 async function convertTextOrData(file: File, targetId: string): Promise<BrowserResult> {
+  if (file.size > MAX_TEXT_INPUT_BYTES)
+    throw new Error(
+      `Browser text conversion is limited to ${Math.round(MAX_TEXT_INPUT_BYTES / 1024 / 1024)} MB per file on this device. Use the CLI for larger text files.`,
+    );
   const source = await file.text();
   const extension = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] ?? "";
   const inputMime = file.type.toLowerCase().split(";")[0].trim();
@@ -839,27 +1137,8 @@ async function convertTextOrData(file: File, targetId: string): Promise<BrowserR
   if (["csv", "tsv"].includes(targetId)) {
     let rows: string[][];
     if (isJson) {
-      const records = !isLineJsonInput
-        ? JSON.parse(source)
-        : source
-            .split(/\r?\n/)
-            .filter(Boolean)
-            .map((line) => JSON.parse(line));
-      const list = Array.isArray(records) ? records : [records];
-      const headers = [...new Set(list.flatMap((record) => Object.keys(record ?? {})))];
-      rows = [
-        headers,
-        ...list.map((record) =>
-          headers.map((header) => {
-            const value = record?.[header];
-            return value === null || value === undefined
-              ? ""
-              : typeof value === "object"
-                ? JSON.stringify(value)
-                : String(value);
-          }),
-        ),
-      ];
+      const records = !isLineJsonInput ? parseBoundedJson(source) : parseBoundedJsonLines(source);
+      rows = jsonRecordsToRows(records);
     } else if (isTable) {
       rows = parseDelimited(source, isTsvInput ? "\t" : ",");
     } else {
@@ -876,17 +1155,10 @@ async function convertTextOrData(file: File, targetId: string): Promise<BrowserR
         .map((row) =>
           Object.fromEntries(headers.map((header, index) => [header, row[index] ?? ""])),
         );
-      output = JSON.stringify(records, null, 2);
+      output = JSON.stringify(records);
     } else if (isLineJsonInput) {
-      output = JSON.stringify(
-        source
-          .split(/\r?\n/)
-          .filter(Boolean)
-          .map((line) => JSON.parse(line)),
-        null,
-        2,
-      );
-    } else if (isJson) output = JSON.stringify(JSON.parse(source), null, 2);
+      output = JSON.stringify(parseBoundedJsonLines(source));
+    } else if (isJson) output = JSON.stringify(parseBoundedJson(source));
     else throw new Error("JSON output requires a JSON, JSONL, CSV or TSV input.");
     mime = "application/json";
   } else if (targetId === "html") {
@@ -909,6 +1181,8 @@ async function convertTextOrData(file: File, targetId: string): Promise<BrowserR
   }
 
   const blob = new Blob([output], { type: `${mime};charset=utf-8` });
+  if (blob.size > MAX_TEXT_OUTPUT_BYTES)
+    throw new Error("The converted text output exceeds the 16 MB browser safety limit.");
   return result(file, outputExtension, mime, blob);
 }
 
@@ -923,6 +1197,8 @@ async function convertPdf(
       ignoreEncryption: false,
       updateMetadata: false,
     });
+    if (document.getPageCount() > MAX_PDF_PAGES)
+      throw new Error(`PDF re-saving is limited to ${MAX_PDF_PAGES} pages in the browser.`);
     const saved = await document.save({ useObjectStreams: true });
     const blob = new Blob(
       [saved.buffer.slice(saved.byteOffset, saved.byteOffset + saved.byteLength) as ArrayBuffer],
@@ -936,6 +1212,8 @@ async function convertPdf(
   const loadingTask = pdfjs.getDocument({ data: bytes, useSystemFonts: true });
   try {
     const document = await loadingTask.promise;
+    if (document.numPages > MAX_PDF_PAGES)
+      throw new Error(`Browser PDF processing is limited to ${MAX_PDF_PAGES} pages.`);
     if (targetId === "pdf-ocr-txt") {
       if (document.numPages > 50)
         throw new Error(
@@ -963,6 +1241,8 @@ async function convertPdf(
           pages.push(
             `Page ${pageNumber} (confidence ${Math.round(recognised.data.confidence)}%)\n${recognised.data.text.trim()}`,
           );
+          if (pages.reduce((total, entry) => total + entry.length, 0) > MAX_PDF_TEXT_CHARACTERS)
+            throw new Error("OCR text exceeds the browser output safety limit.");
           page.cleanup();
           canvas.width = 1;
           canvas.height = 1;
@@ -974,6 +1254,8 @@ async function convertPdf(
       }
     }
     if (targetId === "pdf-txt") {
+      if (document.numPages > 500)
+        throw new Error("Browser PDF text extraction is limited to 500 pages.");
       const pages: string[] = [];
       for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
         const page = await document.getPage(pageNumber);
@@ -986,12 +1268,15 @@ async function convertPdf(
         pages.push(strings.join(" "));
         page.cleanup();
       }
-      const blob = new Blob([pages.join("\n\n--- Page break ---\n\n")], {
-        type: "text/plain;charset=utf-8",
-      });
+      const text = pages.join("\n\n--- Page break ---\n\n");
+      if (text.length > MAX_PDF_TEXT_CHARACTERS)
+        throw new Error("The extracted PDF text exceeds the browser output safety limit.");
+      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
       return result(file, "txt", "text/plain", blob);
     }
     if (targetId === "pdf-html") {
+      if (document.numPages > 500)
+        throw new Error("Browser PDF text export is limited to 500 pages.");
       const pages: string[] = [];
       for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
         const page = await document.getPage(pageNumber);
@@ -1008,6 +1293,8 @@ async function convertPdf(
         page.cleanup();
       }
       const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${htmlEscape(file.name)}</title></head><body>${pages.join("\n")}</body></html>`;
+      if (html.length > MAX_PDF_TEXT_CHARACTERS)
+        throw new Error("The extracted PDF HTML exceeds the browser output safety limit.");
       return result(
         file,
         "html",
@@ -1016,6 +1303,8 @@ async function convertPdf(
       );
     }
     if (targetId === "pdf-md") {
+      if (document.numPages > 500)
+        throw new Error("Browser PDF Markdown export is limited to 500 pages.");
       const pages: string[] = [];
       for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
         const page = await document.getPage(pageNumber);
@@ -1031,17 +1320,21 @@ async function convertPdf(
         pages.push(`## Page ${pageNumber}\n\n${text}`);
         page.cleanup();
       }
+      const markdown = pages.join("\n\n");
+      if (markdown.length > MAX_PDF_TEXT_CHARACTERS)
+        throw new Error("The extracted PDF Markdown exceeds the browser output safety limit.");
       return result(
         file,
         "md",
         "text/markdown",
-        new Blob([pages.join("\n\n")], { type: "text/markdown;charset=utf-8" }),
+        new Blob([markdown], { type: "text/markdown;charset=utf-8" }),
       );
     }
     if (targetId === "pdf-png" || targetId === "pdf-jpg" || targetId.startsWith("pdf-pages:")) {
       if (document.numPages > 150)
         throw new Error("This PDF has more than 150 pages. Split it or use the desktop edition.");
       const images: Record<string, Uint8Array> = {};
+      let totalPageBytes = 0;
       const usesMagick = targetId.startsWith("pdf-pages:");
       const magickFormat = usesMagick ? targetId.slice("pdf-pages:".length) : "";
       const legacyJpg = targetId === "pdf-jpg";
@@ -1064,6 +1357,9 @@ async function convertPdf(
           viewport,
         }).promise;
         const png = await canvas.convertToBlob({ type: "image/png" });
+        totalPageBytes += png.size;
+        if (totalPageBytes > MAX_PDF_ARCHIVE_BYTES)
+          throw new Error("Rendered PDF pages exceed this device's browser archive limit.");
         let pageBytes: Uint8Array;
         if (usesMagick) {
           const pageFile = new File([png], `page-${String(pageNumber).padStart(4, "0")}.png`, {
@@ -1077,12 +1373,17 @@ async function convertPdf(
             : png;
           pageBytes = new Uint8Array(await blob.arrayBuffer());
         }
+        totalPageBytes += usesMagick ? pageBytes.byteLength : 0;
+        if (totalPageBytes > MAX_PDF_ARCHIVE_BYTES)
+          throw new Error("Converted PDF pages exceed this device's browser archive limit.");
         images[`page-${String(pageNumber).padStart(4, "0")}.${outputExtension}`] = pageBytes;
         page.cleanup();
         canvas.width = 1;
         canvas.height = 1;
       }
       const zip = zipSync(images, { level: 1 });
+      if (zip.byteLength > MAX_PDF_ARCHIVE_BYTES)
+        throw new Error("The rendered PDF archive exceeds this device's browser output limit.");
       const blob = new Blob(
         [zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer],
         { type: "application/zip" },
@@ -1177,8 +1478,13 @@ async function inspectFileAsText(file: File): Promise<BrowserResult> {
 }
 
 async function convertDocx(file: File, targetId: string): Promise<BrowserResult> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  inspectZip(bytes);
   const mammoth = await import("mammoth");
-  const arrayBuffer = await file.arrayBuffer();
+  const arrayBuffer = bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
   if (targetId === "document-txt" || targetId === "docx-txt") {
     const extracted = await mammoth.extractRawText({ arrayBuffer });
     const blob = new Blob([extracted.value], { type: "text/plain;charset=utf-8" });
@@ -1208,7 +1514,7 @@ async function convertDocx(file: File, targetId: string): Promise<BrowserResult>
 }
 
 async function convertOdt(file: File, targetId: string): Promise<BrowserResult> {
-  const archive = unzipSync(new Uint8Array(await file.arrayBuffer()));
+  const archive = unzipSafe(new Uint8Array(await file.arrayBuffer()));
   const contentBytes = archive["content.xml"];
   if (!contentBytes) throw new Error("The OpenDocument package does not contain content.xml.");
   const xml = strFromU8(contentBytes);
@@ -1261,14 +1567,64 @@ async function convertOdt(file: File, targetId: string): Promise<BrowserResult> 
   throw new Error("Unsupported OpenDocument conversion.");
 }
 
+function assertWorkbookLimits(
+  workbook: import("xlsx").WorkBook,
+  XLSX: typeof import("xlsx"),
+): void {
+  if (!workbook.SheetNames.length) throw new Error("The workbook contains no readable sheets.");
+  if (workbook.SheetNames.length > MAX_WORKBOOK_SHEETS)
+    throw new Error(`The workbook exceeds the ${MAX_WORKBOOK_SHEETS}-sheet browser safety limit.`);
+  let cellCount = 0;
+  for (const name of workbook.SheetNames) {
+    const sheet = workbook.Sheets[name];
+    const reference = sheet?.["!ref"];
+    if (!reference) continue;
+    const range = XLSX.utils.decode_range(reference);
+    const rows = range.e.r - range.s.r + 1;
+    const columns = range.e.c - range.s.c + 1;
+    if (!Number.isSafeInteger(rows) || !Number.isSafeInteger(columns) || rows < 1 || columns < 1)
+      throw new Error(`The workbook contains an invalid range in sheet ${name}.`);
+    cellCount += rows * columns;
+    if (cellCount > MAX_WORKBOOK_CELLS)
+      throw new Error(
+        `The workbook exceeds this device's ${MAX_WORKBOOK_CELLS.toLocaleString()}-cell browser safety limit.`,
+      );
+  }
+}
+
+function assertWorkbookOutputSize(value: string | Uint8Array): void {
+  const size =
+    typeof value === "string" ? new TextEncoder().encode(value).byteLength : value.byteLength;
+  if (size > MAX_WORKBOOK_OUTPUT_BYTES)
+    throw new Error(
+      "The spreadsheet output exceeds the 16 MB browser output limit. Use the desktop edition for larger workbooks.",
+    );
+}
+
 async function convertSpreadsheet(file: File, targetId: string): Promise<BrowserResult> {
+  const sourceExtension = getFileExtension(file.name).replace(/^\./, "");
+  const sourceBytes = new Uint8Array(await file.arrayBuffer());
+  if (["xlsx", "xlsm", "ods", "ots"].includes(sourceExtension)) {
+    validateZipArchive(sourceBytes, {
+      ...BROWSER_ZIP_LIMITS,
+      maxExpandedBytes: MAX_WORKBOOK_EXPANDED_BYTES,
+      maxEntryBytes: Math.min(MAX_WORKBOOK_EXPANDED_BYTES, 16 * 1024 * 1024),
+      maxEntries: 2_000,
+    });
+  }
   const XLSX = await import("xlsx");
-  const workbook = XLSX.read(await file.arrayBuffer(), {
+  const workbook = XLSX.read(sourceBytes, {
     type: "array",
     cellDates: true,
     raw: false,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    cellNF: false,
+    bookFiles: false,
+    bookVBA: false,
   });
-  if (!workbook.SheetNames.length) throw new Error("The workbook contains no readable sheets.");
+  assertWorkbookLimits(workbook, XLSX);
   const sheets = workbook.SheetNames.map((name) => ({ name, sheet: workbook.Sheets[name] }));
   const extension = targetId.slice("sheet:".length);
   const mimeTypes: Record<string, string> = {
@@ -1287,12 +1643,14 @@ async function convertSpreadsheet(file: File, targetId: string): Promise<Browser
     const report = sheets
       .map(({ name, sheet }) => `## ${name}\n${XLSX.utils.sheet_to_csv(sheet, { FS: "\t" })}`)
       .join("\n\n");
+    assertWorkbookOutputSize(report);
     return result(file, "pdf", mimeTypes.pdf, await textToPdf(report));
   }
   if (extension === "csv" || extension === "tsv") {
     const output = XLSX.utils.sheet_to_csv(sheets[0].sheet, {
       FS: extension === "tsv" ? "\t" : ",",
     });
+    assertWorkbookOutputSize(output);
     return result(
       file,
       extension,
@@ -1308,6 +1666,7 @@ async function convertSpreadsheet(file: File, targetId: string): Promise<Browser
       null,
       2,
     );
+    assertWorkbookOutputSize(output);
     return result(
       file,
       "json",
@@ -1317,6 +1676,7 @@ async function convertSpreadsheet(file: File, targetId: string): Promise<Browser
   }
   if (extension === "html") {
     const output = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${htmlEscape(file.name)}</title></head><body>${sheets.map(({ name, sheet }) => `<section><h2>${htmlEscape(name)}</h2>${XLSX.utils.sheet_to_html(sheet)}</section>`).join("\n")}</body></html>`;
+    assertWorkbookOutputSize(output);
     return result(
       file,
       "html",
@@ -1336,7 +1696,7 @@ async function convertSpreadsheet(file: File, targetId: string): Promise<Browser
           ),
         );
         if (!values.length) return `## ${name}\n\n`;
-        const width = Math.max(...values.map((row) => row.length), 1);
+        const width = values.reduce((max, row) => Math.max(max, row.length), 1);
         const normalized = values.map((row) => [
           ...row,
           ...Array(Math.max(0, width - row.length)).fill(""),
@@ -1349,6 +1709,7 @@ async function convertSpreadsheet(file: File, targetId: string): Promise<Browser
           .join("\n")}`;
       })
       .join("\n\n");
+    assertWorkbookOutputSize(output);
     return result(
       file,
       "md",
@@ -1360,6 +1721,7 @@ async function convertSpreadsheet(file: File, targetId: string): Promise<Browser
     const output = sheets
       .map(({ name, sheet }) => `## ${name}\n${XLSX.utils.sheet_to_csv(sheet, { FS: "\t" })}`)
       .join("\n\n");
+    assertWorkbookOutputSize(output);
     return result(
       file,
       "txt",
@@ -1373,28 +1735,39 @@ async function convertSpreadsheet(file: File, targetId: string): Promise<Browser
     bookType: extension as "xlsx" | "xls" | "ods",
     type: "array",
   });
+  assertWorkbookOutputSize(output);
   const blob = new Blob([output], { type: mimeTypes[extension] });
   return result(file, extension, mimeTypes[extension], blob);
 }
 
 function resolveEpubResource(opfPath: string, href: string): string {
-  const base = opfPath.split("/").slice(0, -1);
-  const segments = [...base, ...decodeURIComponent(href.split("#")[0]).split("/")];
-  const resolved: string[] = [];
-  for (const segment of segments) {
-    if (!segment || segment === ".") continue;
-    if (segment === "..") resolved.pop();
-    else resolved.push(segment);
+  let decodedHref: string;
+  try {
+    decodedHref = decodeURIComponent(href.split(/[?#]/, 1)[0] ?? "");
+  } catch {
+    return "";
   }
-  return resolved.join("/");
+  const resolved = opfPath.split("/").slice(0, -1);
+  for (const segment of decodedHref.replace(/\\/g, "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (!resolved.length) return "";
+      resolved.pop();
+    } else {
+      resolved.push(segment);
+    }
+  }
+  const result = resolved.join("/");
+  return safeArchivePath(result);
 }
 
 async function convertEpub(file: File, targetId: string): Promise<BrowserResult> {
-  const archive = unzipSync(new Uint8Array(await file.arrayBuffer()));
+  const archive = unzipSafe(new Uint8Array(await file.arrayBuffer()));
   const container = archive["META-INF/container.xml"];
   if (!container) throw new Error("The EPUB package is missing META-INF/container.xml.");
   const containerXml = strFromU8(container);
-  const opfPath = containerXml.match(/<rootfile\b[^>]*full-path=["']([^"']+)["']/i)?.[1];
+  const rawOpfPath = containerXml.match(/<rootfile\b[^>]*full-path=["']([^"']+)["']/i)?.[1];
+  const opfPath = rawOpfPath ? safeArchivePath(rawOpfPath) : "";
   if (!opfPath || !archive[opfPath])
     throw new Error("The EPUB package's OPF manifest could not be found.");
   const opf = strFromU8(archive[opfPath]);
@@ -1415,6 +1788,10 @@ async function convertEpub(file: File, targetId: string): Promise<BrowserResult>
     .filter((name): name is string => Boolean(name && archive[name]));
   if (!chapterPaths.length)
     throw new Error("The EPUB reading order contains no readable XHTML chapters.");
+  if (chapterPaths.length > MAX_PRESENTATION_SLIDES)
+    throw new Error(
+      `EPUB chapter count exceeds the ${MAX_PRESENTATION_SLIDES}-chapter browser safety limit.`,
+    );
   const chapters = chapterPaths.map((name, index) => {
     const source = strFromU8(archive[name]);
     const body = source.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i)?.[1] ?? source;
@@ -1428,6 +1805,12 @@ async function convertEpub(file: File, targetId: string): Promise<BrowserResult>
       text: stripHtml(clean),
     };
   });
+  const epubTextSize = chapters.reduce(
+    (total, chapter) => total + chapter.text.length + chapter.markdown.length + chapter.html.length,
+    0,
+  );
+  if (epubTextSize > MAX_PDF_TEXT_CHARACTERS * 3)
+    throw new Error("EPUB extracted content exceeds the browser output safety limit.");
   if (targetId === "ebook-txt")
     return result(
       file,
@@ -1468,20 +1851,33 @@ async function convertEpub(file: File, targetId: string): Promise<BrowserResult>
 }
 
 async function convertPresentation(file: File, targetId: string): Promise<BrowserResult> {
-  const files = unzipSync(new Uint8Array(await file.arrayBuffer()));
-  const slideNames = Object.keys(files)
-    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
-    .sort(
-      (a, b) => Number(a.match(/slide(\d+)/i)?.[1] ?? 0) - Number(b.match(/slide(\d+)/i)?.[1] ?? 0),
-    );
+  const files = unzipSafe(new Uint8Array(await file.arrayBuffer()));
+  const slideNames = getPresentationSlideOrder(
+    files["ppt/presentation.xml"] ? strFromU8(files["ppt/presentation.xml"]) : "",
+    files["ppt/_rels/presentation.xml.rels"]
+      ? strFromU8(files["ppt/_rels/presentation.xml.rels"])
+      : "",
+    Object.keys(files),
+  );
   if (!slideNames.length) throw new Error("No readable PowerPoint slide XML was found.");
+  if (slideNames.length > MAX_PRESENTATION_SLIDES)
+    throw new Error(
+      `Presentation exceeds the ${MAX_PRESENTATION_SLIDES}-slide browser safety limit.`,
+    );
   const slides = slideNames.map((name, index) => {
     const xml = strFromU8(files[name]);
-    const text = [...xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)]
-      .map((match) => decodeXmlText(match[1]))
-      .join("");
+    const paragraphs = [...xml.matchAll(/<a:p\b[^>]*>([\s\S]*?)<\/a:p>/g)]
+      .map((paragraph) =>
+        [...paragraph[1].matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)]
+          .map((match) => decodeXmlText(match[1]))
+          .join(""),
+      )
+      .filter((paragraph) => paragraph.length > 0);
+    const text = paragraphs.join("\n");
     return { number: index + 1, text: text || "[No text found on this slide]" };
   });
+  if (slides.reduce((total, slide) => total + slide.text.length, 0) > MAX_PDF_TEXT_CHARACTERS)
+    throw new Error("Presentation text exceeds the browser output safety limit.");
   if (targetId === "presentation-txt") {
     const blob = new Blob(
       [slides.map((slide) => `Slide ${slide.number}\n${slide.text}`).join("\n\n")],
@@ -1670,7 +2066,34 @@ function parseTtmlSubtitles(source: string): SubtitleCue[] {
   });
 }
 
+function assertSubtitleCueLimit(source: string, extension: string): void {
+  let lineCount = 1;
+  for (let index = 0; index < source.length; index += 1) {
+    if (source.charCodeAt(index) === 10 && ++lineCount > MAX_SUBTITLE_LINES) {
+      throw new Error(
+        `The subtitle file exceeds this device's ${MAX_SUBTITLE_LINES.toLocaleString()}-line browser safety limit.`,
+      );
+    }
+  }
+  const pattern = [".ass", ".ssa"].includes(extension)
+    ? /^\s*Dialogue:/gim
+    : [".ttml", ".dfxp"].includes(extension)
+      ? /<p\b/gi
+      : extension === ".sbv"
+        ? /\r?\n\s*\r?\n/g
+        : /-->/g;
+  let count = 0;
+  while (pattern.exec(source)) {
+    count += 1;
+    if (count > MAX_SUBTITLE_CUES)
+      throw new Error(
+        `The subtitle file exceeds this device's ${MAX_SUBTITLE_CUES.toLocaleString()}-cue browser safety limit.`,
+      );
+  }
+}
+
 function parseTextSubtitleCues(source: string, extension: string): SubtitleCue[] {
+  assertSubtitleCueLimit(source, extension);
   if ([".ass", ".ssa"].includes(extension)) return parseAssSubtitles(source);
   if (extension === ".sbv") return parseSbvSubtitles(source);
   if ([".ttml", ".dfxp"].includes(extension)) return parseTtmlSubtitles(source);
@@ -1694,6 +2117,10 @@ function parseTextSubtitleCues(source: string, extension: string): SubtitleCue[]
 }
 
 async function convertSubtitle(file: File, targetId: string): Promise<BrowserResult> {
+  if (file.size > MAX_SUBTITLE_INPUT_BYTES)
+    throw new Error(
+      `Browser subtitle conversion is limited to ${Math.round(MAX_SUBTITLE_INPUT_BYTES / 1024 / 1024)} MB per file on this device.`,
+    );
   const sourceExtension = getFileExtension(file.name);
   const source = await file.text();
   const cues = parseTextSubtitleCues(source, sourceExtension);
@@ -1773,10 +2200,9 @@ async function extractArchiveIndex(file: File): Promise<BrowserResult> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let entries: Record<string, Uint8Array>;
   if (lower.endsWith(".zip")) {
-    inspectZip(bytes);
-    entries = unzipSync(bytes);
+    entries = unzipSafe(bytes);
   } else if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz"))
-    entries = parseTar(gunzipSync(bytes));
+    entries = parseTar(await gunzipBounded(bytes));
   else if (lower.endsWith(".tar")) entries = parseTar(bytes);
   else return inspectFileAsText(file);
   const rows = Object.entries(entries).map(([name, content]) => `${name}\t${content.length} bytes`);
@@ -1874,28 +2300,26 @@ const scope = self as unknown as {
   onmessage: ((event: MessageEvent<BrowserRequest>) => void) | null;
   postMessage: (message: WorkerResponse) => void;
 };
+let workerQueue: Promise<void> = Promise.resolve();
+
 scope.onmessage = (event: MessageEvent<BrowserRequest>) => {
   const task = event.data;
-  if (task.type === "image-formats") {
-    void getImageFormatCapabilities()
-      .then((formats) => scope.postMessage({ id: task.id, ok: true, formats }))
-      .catch((error: unknown) =>
-        scope.postMessage({
-          id: task.id,
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
-    return;
-  }
-
-  void execute(task)
-    .then((converted) => scope.postMessage({ id: task.id, ok: true, result: converted }))
-    .catch((error: unknown) =>
+  const runTask = async () => {
+    try {
+      if (task.type === "image-formats") {
+        const formats = await getImageFormatCapabilities();
+        scope.postMessage({ id: task.id, ok: true, formats });
+        return;
+      }
+      const converted = await execute(task);
+      scope.postMessage({ id: task.id, ok: true, result: converted });
+    } catch (error) {
       scope.postMessage({
         id: task.id,
         ok: false,
         error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+      });
+    }
+  };
+  workerQueue = workerQueue.then(runTask, runTask);
 };

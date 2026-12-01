@@ -24,6 +24,17 @@ AnyToAny brings file conversion into one workspace. Convert individual files or 
 - Individual access to converted files, with batch collection where supported.
 - Browser and Electron desktop experiences built from a shared codebase.
 - A command-line interface for command-line workflows.
+- Sequential batch processing with paged file cards and locally stored output blobs.
+
+### Large browser batches
+
+The browser workspace accepts up to **10,000 files per batch**, with a **75 MiB per-file limit**, a **10 GiB combined source limit**, and a **50,000-output-job limit**. The app processes conversion work sequentially instead of running thousands of memory-intensive jobs at once. File cards are paged, completed output data is stored in IndexedDB rather than retained in React state, and the browser's available storage is checked during conversion.
+
+These are admission and safety limits, not a promise that every 10,000-file selection will finish on every device. Actual completion depends on file validity, selected conversions, browser storage quota, available disk space, memory, CPU, and the codecs available to the browser. If storage becomes insufficient, the app stops the batch cleanly and keeps completed results available for export where storage permits. Avoid clearing browser site data while results are waiting to be exported.
+
+For very large result sets, use **Save to folder** where the browser supports the File System Access API. ZIP exports stream to the chosen file in a dedicated worker. Browsers without that capability use a device-aware in-memory ZIP limit and may require individual downloads or a smaller archive. ZIP output count is limited to 50,000 files.
+
+The Windows desktop build also includes native FFmpeg media conversion and PDF → DOCX/DOC through LibreOffice Writer PDF Import. PDF-to-Word reconstructs selectable text and page objects; it cannot recover the original Word styles or semantic table structure, and scanned PDF pages remain images. See [PDF-to-Word notes](PDF-TO-WORD.md).
 
 The exact set of supported input and output formats depends on the current version, environment, and conversion engine available for each format. Not every format combination is supported. Check the available options in the app before relying on a particular conversion.
 
@@ -126,3 +137,7 @@ Third-party dependencies and bundled components retain their respective licences
 ## A note on project maturity
 
 AnyToAny is actively evolving. Please check the latest release notes before relying on it for important or irreplaceable files. Keep backups of original files and verify converted outputs before deleting source files.
+
+## Large browser batches
+
+The browser workspace can queue up to 10,000 source files (75 MiB per file, 10 GiB combined source bytes and 50,000 output jobs). Conversions are processed sequentially, outputs are stored in IndexedDB, and the workspace paginates groups and file cards to avoid rendering the entire batch. Browser storage, device memory, codec support and per-format safety limits still determine which batches can finish. Use Save to folder on a supported browser for large exports; in-memory ZIP downloads have a device-aware size limit.

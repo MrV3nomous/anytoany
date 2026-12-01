@@ -14,7 +14,7 @@ export interface BrowserTarget {
   extension: string;
   mimeType: string;
   description: string;
-  engine: "worker" | "media";
+  engine: "worker" | "media" | "document" | "ocr-document";
   category?: string;
   quality?: boolean;
   resize?: boolean;
@@ -179,14 +179,18 @@ export function classifyBrowserFile(file: File): ClassifiedFile {
     support,
     formatKey: useExtensionGroup
       ? extension.replace(/^\./, "")
-      : (format?.id ?? mimeHint?.id ?? (extension.replace(/^\./, "") || mime || "unknown")),
+      : (format?.id ??
+        mimeHint?.id ??
+        (fallbackFamily === "unknown" ? "unknown" : `${family}-unlisted`)),
     formatLabel: useExtensionGroup
       ? extension
         ? extension.slice(1).toUpperCase()
         : (format?.label ?? "Unknown format")
       : (format?.label ??
         mimeHint?.label ??
-        (extension ? extension.slice(1).toUpperCase() : mime || "Unknown format")),
+        (fallbackFamily === "unknown"
+          ? "Unknown formats"
+          : `${family[0]?.toUpperCase()}${family.slice(1)} files`)),
     ...(format ? { format } : {}),
   };
 }

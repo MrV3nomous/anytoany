@@ -33,6 +33,17 @@ describe("browser file classification", () => {
     ).toContain("inspect-txt");
   });
 
+  it("groups unlisted formats by detected family to keep high-volume queues compact", () => {
+    const unknown = classifyBrowserFile(makeFile("mystery.one-off"));
+    const otherUnknown = classifyBrowserFile(makeFile("different.extension"));
+    const image = classifyBrowserFile(makeFile("camera.unknown", "image/x-camera-format"));
+    const otherImage = classifyBrowserFile(makeFile("other.custom", "image/x-camera-format"));
+    expect(unknown.formatKey).toBe("unknown");
+    expect(otherUnknown.formatKey).toBe("unknown");
+    expect(image.formatKey).toBe("image-unlisted");
+    expect(otherImage.formatKey).toBe("image-unlisted");
+  });
+
   it("offers text-family targets based on the source MIME type", () => {
     expect(
       getBrowserTargets("document", "browser", [makeFile("notes.bin", "text/plain")], []).map(

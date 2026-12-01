@@ -6,22 +6,29 @@ redistribution obligations have been discharged.
 
 ## Browser and media components
 
-| Component | Version | Declared licence | Upstream source |
-|---|---:|---|---|
-| @ffmpeg/core | 0.12.10 | GPL-2.0-or-later | https://github.com/ffmpegwasm/ffmpeg.wasm/tree/v12.10 |
-| @ffmpeg/ffmpeg | 0.12.15 | MIT | https://github.com/ffmpegwasm/ffmpeg.wasm/tree/v12.15 |
-| @imagemagick/magick-wasm | 0.0.46 | Apache-2.0 | https://github.com/dlemstra/magick-wasm |
-| heic-to | 1.6.7 | LGPL-3.0 | https://github.com/hoppergee/heic-to |
-| libheif bundled by heic-to | 1.23.7 | LGPL-3.0 | https://github.com/strukturag/libheif/tree/v1.23.7 |
-| SheetJS Community Edition (`xlsx`) | 0.20.3 | Apache-2.0 | https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz |
+| Component                          | Version | Declared licence | Upstream source                                       |
+| ---------------------------------- | ------: | ---------------- | ----------------------------------------------------- |
+| @ffmpeg/core                       | 0.12.10 | GPL-2.0-or-later | https://github.com/ffmpegwasm/ffmpeg.wasm/tree/v12.10 |
+| @ffmpeg/ffmpeg                     | 0.12.15 | MIT              | https://github.com/ffmpegwasm/ffmpeg.wasm/tree/v12.15 |
+| @imagemagick/magick-wasm           |  0.0.46 | Apache-2.0       | https://github.com/dlemstra/magick-wasm               |
+| heic-to                            |   1.6.7 | LGPL-3.0         | https://github.com/hoppergee/heic-to                  |
+| libheif bundled by heic-to         |  1.23.7 | LGPL-3.0         | https://github.com/strukturag/libheif/tree/v1.23.7    |
+| SheetJS Community Edition (`xlsx`) |  0.20.3 | Apache-2.0       | https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz   |
 
 ## CLI HEIC components
 
-| Component | Version | Declared licence | Upstream source |
-|---|---:|---|---|
-| heic-convert | 2.1.0 | ISC | https://github.com/catdad-experiments/heic-convert |
-| heic-decode | 2.1.0 | ISC | https://github.com/catdad-experiments/heic-decode |
-| libheif-js | 1.23.5 | LGPL-3.0 | https://github.com/catdad-experiments/libheif-js |
+| Component    | Version | Declared licence | Upstream source                                    |
+| ------------ | ------: | ---------------- | -------------------------------------------------- |
+| heic-convert |   2.1.0 | ISC              | https://github.com/catdad-experiments/heic-convert |
+| heic-decode  |   2.1.0 | ISC              | https://github.com/catdad-experiments/heic-decode  |
+| libheif-js   |  1.23.5 | LGPL-3.0         | https://github.com/catdad-experiments/libheif-js   |
+
+## Windows desktop Office/PDF import runtime
+
+| Component                                                                                                                                                                                                                                                                                                                                                                                                                                    | Version | Declared licence                          | Upstream source                                                                    |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------: | ----------------------------------------- | ---------------------------------------------------------------------------------- |
+| LibreOffice Windows runtime                                                                                                                                                                                                                                                                                                                                                                                                                  |  26.8.3 | MPL-2.0 and additional component licences | https://git.libreoffice.org/core/ ; https://www.libreoffice.org/about-us/licenses/ |
+| The Windows desktop package includes the LibreOffice runtime prepared from the official Windows x64 MSI. The package manifest pins the MSI version and checksum. Preserve the MSI/source references, all component notices and the corresponding source materials required by the licences of the redistributed binaries. The exact source archive for LibreOffice 26.8.3.1 is available from the official LibreOffice source download area. |
 
 ## FFmpeg source information
 

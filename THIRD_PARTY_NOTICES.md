@@ -17,20 +17,21 @@ AnyToAny's own source code is offered under the MIT License. Dependencies and lo
 - **SheetJS Community Edition (`xlsx`) 0.20.3** — Apache-2.0. Installed from the official SheetJS CDN distribution rather than the outdated npm registry release. Used for local spreadsheet, delimited-text and JSON table conversion. See [SheetJS installation documentation](https://docs.sheetjs.com/docs/getting-started/installation/).
 - Tesseract.js — Apache-2.0. Browser-side OCR; its trained language data is obtained separately on first use.
 - `@ffmpeg/ffmpeg` — MIT. JavaScript wrapper for the browser FFmpeg runtime.
-- `@ffmpeg/core` — GPL-2.0-or-later. FFmpeg WebAssembly codec core used for browser audio/video conversion. Review the exact FFmpeg build configuration and comply with its GPL obligations before redistributing a bundled application.
+- `@ffmpeg/core` — GPL-2.0-or-later. FFmpeg WebAssembly codec core used for browser audio/video conversion. The browser core and its GPL terms are separate from the native Windows FFmpeg runtime described in `licenses/FFMPEG-DISTRIBUTION.md`.
+- **Bundled Windows FFmpeg / FFprobe** — the Windows x64 desktop package downloads the `LGPL shared` variant from FFmpeg-Builds at packaging time. The archive SHA-256 is checked against the upstream release checksum file. The exact runtime revision and configure output are written to `resources/ffmpeg/BUILD_INFO.txt` and included with the application. See `licenses/FFMPEG-DISTRIBUTION.md` and `licenses/LGPL-2.1.txt`; corresponding source materials for the exact release must accompany the public distribution.
+- **Bundled Windows LibreOffice 26.8.3 runtime** — MPL-2.0 and additional licences/notices for included components. The runtime is extracted from the official Windows x64 MSI at packaging time. Retain all upstream notices and provide the corresponding source materials required by the applicable licences; see `licenses/LIBREOFFICE-DISTRIBUTION.md`.
 
 ## Optional local tools (not bundled by AnyToAny)
 
 - FFmpeg / FFprobe — LGPL or GPL depending on build configuration and enabled libraries. Users should review the licence of the exact build they install.
 - 7-Zip — LGPL with unRAR-related licensing restrictions; AnyToAny uses it as an external executable and does not bundle it.
 - ImageMagick — ImageMagick License; delegates may have separate licences.
-- LibreOffice — MPL-2.0 and other notices for included components.
 - Poppler — GPL-2.0-or-later.
 - Calibre — GPL-3.0.
 - xorriso — GPL-3.0-or-later.
 - Ghostscript, native Tesseract, Blender, FontForge, qpdf and MuPDF may be used by optional or future adapters; each has its own licence and is not bundled in this release.
 
-When packaging or redistributing AnyToAny, retain relevant third-party licence notices and comply with each component's terms. In particular, review LGPL/GPL obligations for HEIF, FFmpeg WebAssembly core and any optional engines before redistributing a bundled build. This notice is informational, not legal advice.
+When packaging or redistributing AnyToAny, retain relevant third-party licence notices and comply with each component's terms. In particular, review LGPL/GPL obligations for HEIF, FFmpeg WebAssembly core, the bundled LibreOffice runtime and any optional engines before redistributing a bundled build. This notice is informational, not legal advice.
 
 ## Browser/PWA conversion additions in v0.5.0
 
@@ -39,7 +40,6 @@ When packaging or redistributing AnyToAny, retain relevant third-party licence n
 - **gifenc** — MIT License. Used for single-frame GIF encoding in the browser worker.
 - **fflate** — MIT License. Used for local ZIP/TAR/GZIP operations and downloadable result bundles.
 - **pdf-lib** — MIT License. Used for image/text PDF creation and PDF re-saving.
-
 
 ## Additional browser/PWA image engine in v0.6.0
 

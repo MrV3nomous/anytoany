@@ -1,8 +1,13 @@
-import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Command } from "commander";
+import {
+  commitStagedOutput,
+  createOutputStagingDirectory,
+  reserveBatchOutputPath,
+} from "./output.js";
 import { requireExecutable, runLocal } from "./process.js";
 
 const DOCUMENT_OUTPUTS = new Set([
@@ -28,11 +33,13 @@ const DOCUMENT_OUTPUTS = new Set([
 export async function runDocumentCommand(argv: string[]): Promise<void> {
   const command = new Command("document");
   command.description(
-    "Convert office documents, spreadsheets and presentations using LibreOffice.",
+    "Convert office documents, spreadsheets, presentations and selectable-text PDFs using LibreOffice.",
   );
   command
     .command("convert")
-    .description("Convert a document to a supported office/document format")
+    .description(
+      "Convert a document to a supported office/document format; PDF sources can be imported to DOCX or DOC",
+    )
     .argument("<inputs...>", "One or more input documents")
     .requiredOption("-o, --output <directory>", "Explicit output directory")
     .requiredOption("-f, --format <format>", `Target format: ${[...DOCUMENT_OUTPUTS].join(", ")}`)
@@ -50,12 +57,21 @@ export async function runDocumentCommand(argv: string[]): Promise<void> {
       let converted = 0,
         skipped = 0,
         failed = 0;
+      const reservedOutputs = new Set<string>();
       for (let index = 0; index < inputs.length; index += 1) {
         const source = path.resolve(inputs[index]);
         const sourceExt = path.extname(source);
-        const output = path.join(outputDir, `${path.basename(source, sourceExt)}.${format}`);
-        const profile = await mkdtemp(path.join(os.tmpdir(), "anytoany-lo-profile-"));
+        const output = reserveBatchOutputPath(
+          outputDir,
+          `${path.basename(source, sourceExt)}.${format}`,
+          reservedOutputs,
+        );
+        let profile: string | null = null;
         try {
+          const sourceInfo = await stat(source);
+          if (!sourceInfo.isFile() || sourceInfo.size > 512 * 1024 * 1024)
+            throw new Error("Document inputs are limited to regular files no larger than 512 MB.");
+          profile = await mkdtemp(path.join(os.tmpdir(), "anytoany-lo-profile-"));
           if (path.resolve(output) === path.resolve(source))
             throw new Error(
               "Input and output resolve to the same file. Choose another output directory or format.",
@@ -69,30 +85,40 @@ export async function runDocumentCommand(argv: string[]): Promise<void> {
               );
               continue;
             }
-            await rm(output, { force: true });
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           }
-          const profileUrl = pathToFileURL(profile).href;
-          await runLocal(
-            soffice,
-            [
+          const stagingDirectory = await createOutputStagingDirectory(outputDir);
+          const stagedOutput = path.join(stagingDirectory, path.basename(output));
+          try {
+            const profileUrl = pathToFileURL(profile).href;
+            const pdfToWord =
+              sourceExt.toLowerCase() === ".pdf" && (format === "docx" || format === "doc");
+            const outputFilter = format === "docx" ? "MS Word 2007 XML" : "MS Word 97";
+            const conversionArgs = [
               "--headless",
               "--nologo",
               "--nodefault",
               "--nolockcheck",
               `-env:UserInstallation=${profileUrl}`,
+            ];
+            if (pdfToWord) conversionArgs.push("--infilter=writer_pdf_import");
+            conversionArgs.push(
               "--convert-to",
-              format,
+              pdfToWord ? `${format}:${outputFilter}` : format,
               "--outdir",
-              outputDir,
+              stagingDirectory,
               source,
-            ],
-            10 * 60 * 1000,
-            32 * 1024 * 1024,
-          );
-          await access(output);
-          converted += 1;
+            );
+            await runLocal(soffice, conversionArgs, 30 * 60 * 1000, 32 * 1024 * 1024);
+            const stagedInfo = await stat(stagedOutput);
+            if (!stagedInfo.isFile() || stagedInfo.size > 1024 * 1024 * 1024)
+              throw new Error("Document output is limited to regular files no larger than 1 GB.");
+            await commitStagedOutput(stagedOutput, output, options.overwrite === true);
+            converted += 1;
+          } finally {
+            await rm(stagingDirectory, { recursive: true, force: true });
+          }
           console.log(
             `[${index + 1}/${inputs.length}] OK ${path.basename(source)} → ${path.basename(output)}`,
           );
@@ -102,7 +128,7 @@ export async function runDocumentCommand(argv: string[]): Promise<void> {
             `[${index + 1}/${inputs.length}] FAILED ${path.basename(source)} — ${error instanceof Error ? error.message : String(error)}`,
           );
         } finally {
-          await rm(profile, { recursive: true, force: true });
+          if (profile) await rm(profile, { recursive: true, force: true });
         }
       }
       console.log(`\nFinished: ${converted} converted, ${skipped} skipped, ${failed} failed.`);

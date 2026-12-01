@@ -25,12 +25,15 @@
     "check:write": "biome check --write --max-diagnostics=200 .",
     "text": "tsx src/cli/index.ts text",
     "convert": "tsx src/cli/index.ts convert",
-    "desktop:dev": "node desktop/dev.js",
+    "desktop:dev": "npm run desktop:prepare:all && node desktop/dev.js",
     "desktop:build": "npm run typecheck && vite build --mode desktop",
-    "desktop:pack": "npm run desktop:build && electron-builder --win dir",
-    "desktop:dist": "npm run desktop:build && electron-builder --win nsis",
-    "desktop:portable": "npm run desktop:build && electron-builder --win portable",
-    "desktop:store": "npm run desktop:build && electron-builder --win appx --x64"
+    "desktop:pack": "npm run desktop:prepare:all && npm run desktop:build && electron-builder --win dir",
+    "desktop:dist": "npm run desktop:prepare:all && npm run desktop:build && electron-builder --win nsis",
+    "desktop:portable": "npm run desktop:prepare:all && npm run desktop:build && electron-builder --win portable",
+    "desktop:store": "npm run desktop:prepare:all && npm run desktop:build && electron-builder --win appx --x64",
+    "desktop:prepare:media": "node scripts/prepare-ffmpeg.mjs",
+    "desktop:prepare:libreoffice": "node scripts/prepare-libreoffice.mjs",
+    "desktop:prepare:all": "npm run desktop:prepare:media && npm run desktop:prepare:libreoffice"
   },
   "dependencies": {
     "@ffmpeg/core": "0.12.10",
@@ -137,6 +140,31 @@
       {
         "from": "build/icon.png",
         "to": "icon.png"
+      },
+      {
+        "from": "build/ffmpeg",
+        "to": "ffmpeg",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build/libreoffice",
+        "to": "libreoffice",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "licenses",
+        "to": "licenses",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "THIRD_PARTY_NOTICES.md",
+        "to": "THIRD_PARTY_NOTICES.md"
       }
     ],
     "appx": {

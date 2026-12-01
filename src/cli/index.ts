@@ -45,8 +45,8 @@ if (firstCommand === "engines") {
 
   function positiveInteger(value: string): number {
     const parsed = Number(value);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100_000) {
-      throw new InvalidArgumentError("Expected a whole number between 1 and 100,000.");
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 16_384) {
+      throw new InvalidArgumentError("Expected a whole number between 1 and 16,384.");
     }
     return parsed;
   }

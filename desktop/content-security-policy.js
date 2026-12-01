@@ -1,0 +1,15 @@
+export const DEVELOPMENT_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' blob: data:",
+  "media-src 'self' blob:",
+  "worker-src 'self' blob: https://cdn.jsdelivr.net",
+  "connect-src 'self' http://127.0.0.1:5173 ws://127.0.0.1:5173 blob: data: https://cdn.jsdelivr.net https://tessdata.projectnaptha.com",
+  "font-src 'self' data:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-src 'none'",
+  "frame-ancestors 'none'",
+].join("; ");

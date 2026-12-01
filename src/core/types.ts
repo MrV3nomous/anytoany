@@ -177,8 +177,8 @@ export function validateConversionOptions(options: ConversionOptions): string[] 
     ["Width", options.width],
     ["Height", options.height],
   ] as const) {
-    if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 100_000)) {
-      errors.push(`${label} must be an integer between 1 and 100,000.`);
+    if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 16_384)) {
+      errors.push(`${label} must be an integer between 1 and 16,384.`);
     }
   }
   return errors;
