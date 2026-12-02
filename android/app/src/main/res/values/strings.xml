@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">AnyToAny</string>
+    <string name="title_activity_main">AnyToAny</string>
+    <string name="package_name">studio.halderdigital.anytoany</string>
+    <string name="custom_url_scheme">studio.halderdigital.anytoany</string>
+</resources>

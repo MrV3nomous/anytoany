@@ -8,12 +8,12 @@ const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(({ mode }) => {
   const desktopBuild = mode === "desktop";
-
+  const androidBuild = mode === "android";
   return {
-    base: desktopBuild ? "./" : "/",
+    base: desktopBuild || androidBuild ? "./" : "/",
     plugins: [
       react(),
-      ...(desktopBuild
+      ...(desktopBuild || androidBuild
         ? []
         : [
             VitePWA({
@@ -73,13 +73,14 @@ export default defineConfig(({ mode }) => {
             }),
           ]),
     ],
-    resolve: desktopBuild
-      ? {
-          alias: {
-            "virtual:pwa-register": path.resolve(projectRoot, "src/web/pwa-register-desktop.ts"),
-          },
-        }
-      : undefined,
+    resolve:
+      desktopBuild || androidBuild
+        ? {
+            alias: {
+              "virtual:pwa-register": path.resolve(projectRoot, "src/web/pwa-register-desktop.ts"),
+            },
+          }
+        : undefined,
     worker: {
       format: "es",
     },

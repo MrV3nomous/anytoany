@@ -16,3 +16,7 @@ Thumbs.db
 *.tsbuildinfo
 /build/ffmpeg/
 /build/libreoffice/
+
+*.jks
+*.keystore
+android/key.properties

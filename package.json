@@ -33,9 +33,13 @@
     "desktop:store": "npm run desktop:prepare:all && npm run desktop:build && electron-builder --win appx --x64",
     "desktop:prepare:media": "node scripts/prepare-ffmpeg.mjs",
     "desktop:prepare:libreoffice": "node scripts/prepare-libreoffice.mjs",
-    "desktop:prepare:all": "npm run desktop:prepare:media && npm run desktop:prepare:libreoffice"
+    "desktop:prepare:all": "npm run desktop:prepare:media && npm run desktop:prepare:libreoffice",
+    "android:build": "npm run typecheck && vite build --mode android",
+    "android:sync": "npm run android:build && npx cap sync android"
   },
   "dependencies": {
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/core": "^8.6.3",
     "@ffmpeg/core": "0.12.10",
     "@ffmpeg/ffmpeg": "0.12.15",
     "@imagemagick/magick-wasm": "^0.0.46",
@@ -57,6 +61,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
+    "@capacitor/cli": "^8.6.3",
     "@types/heic-convert": "^2.1.1",
     "@types/node": "^26.6.10",
     "@types/react": "^19.2.0",
@@ -185,5 +190,8 @@
   "homepage": "https://github.com/MrV3nomous/anytoany#readme",
   "bugs": {
     "url": "https://github.com/MrV3nomous/anytoany/issues"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
   }
 }
