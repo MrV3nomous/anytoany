@@ -20,3 +20,5 @@ Thumbs.db
 *.jks
 *.keystore
 android/key.properties
+# Downloaded Android build artifacts
+/android-build/
